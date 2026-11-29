@@ -5,7 +5,9 @@ import { Api } from "./api.js";
 import { b64, base58, fromB64, fromBase58, utf8 } from "./codec.js";
 import { accountKeys, keyHostOf, keyMessage, loginMessage } from "./keys.js";
 import { FEE_FLOAT, SOL, addressOf, connect, decimalsOf, deposit, keypairOf, privateTransfer, publicSol, sendSol, sync, withdraw, type Client, type Network, type Sent } from "./chain.js";
-import { Dex } from "./dex.js";
+import { Dex, type Payer } from "./dex.js";
+import { Launch } from "./launch.js";
+import { Bridge } from "./bridge.js";
 
 export interface ConnectOptions {
   /** The wallet that owns the account: its 64-byte Solana secret key, as bytes or base58. It never leaves this process. */
@@ -25,6 +27,8 @@ export interface Holding {
 /** A Rings account, signed in with its wallet's key: the same account and private balance the wallet has on rings.run. */
 export class Rings {
   readonly dex: Dex;
+  readonly launch: Launch;
+  readonly bridge: Bridge;
 
   private constructor(
     readonly wallet: string,
@@ -34,12 +38,15 @@ export class Rings {
     readonly client: Client,
     readonly network: Network,
   ) {
-    this.dex = new Dex(api, network, {
+    const payer: Payer = {
       address: this.address,
       wallet,
       holds: async (mint) => (await this.balance([mint])).find((h) => h.mint === mint)?.amount ?? 0n,
       pay: (to, mint, amount) => this.payPrivately(to, mint, amount),
-    });
+    };
+    this.dex = new Dex(api, network, payer);
+    this.launch = new Launch(api, payer);
+    this.bridge = new Bridge(api, network, payer);
   }
 
   static async connect(o: ConnectOptions): Promise<Rings> {
@@ -97,6 +104,7 @@ export class Rings {
 
   /** Coins out of the private balance to a public address, the wallet by default. */
   async withdraw(mint: string, amount: bigint, to: string = this.wallet): Promise<Sent> {
+    await this.mustHold(mint, amount);
     await this.keepFees();
     return withdraw(this.client, { seed: this.account, to: address(to), mint: address(mint), amount });
   }
@@ -106,8 +114,14 @@ export class Rings {
   }
 
   private async payPrivately(to: string, mint: string, amount: bigint): Promise<Sent> {
+    await this.mustHold(mint, amount);
     await this.keepFees();
     return privateTransfer(this.client, { seed: this.account, to: ShieldedAddress.fromBytes(fromB64(to)), mint: address(mint), amount });
+  }
+
+  private async mustHold(mint: string, amount: bigint) {
+    const have = (await this.balance([mint])).find((h) => h.mint === mint)?.amount ?? 0n;
+    if (have < amount) throw new Error(`The private balance holds ${have} of ${mint}, this needs ${amount}. Nothing was sent.`);
   }
 
   // The account key pays the network fees of private transactions: refilled from the wallet when it runs low.
