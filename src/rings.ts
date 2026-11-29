@@ -9,6 +9,7 @@ import { Dex, type Payer } from "./dex.js";
 import { Launch } from "./launch.js";
 import { Bridge } from "./bridge.js";
 import { Liquidity } from "./liquidity.js";
+import { Webhooks } from "./webhooks.js";
 
 export interface ConnectOptions {
   /** The wallet that owns the account: its 64-byte Solana secret key, as bytes or base58. It never leaves this process. */
@@ -31,6 +32,7 @@ export class Rings {
   readonly launch: Launch;
   readonly bridge: Bridge;
   readonly liquidity: Liquidity;
+  readonly webhooks: Webhooks;
 
   private constructor(
     readonly wallet: string,
@@ -50,6 +52,7 @@ export class Rings {
     this.launch = new Launch(api, payer);
     this.bridge = new Bridge(api, network, payer);
     this.liquidity = new Liquidity(api, payer);
+    this.webhooks = new Webhooks(api);
   }
 
   static async connect(o: ConnectOptions): Promise<Rings> {

@@ -54,4 +54,4 @@ export function accountKeys(wallet: string, signature: Uint8Array): AccountKeys 
 }
 
 /** The site whose keys a host uses: the Rings sites all share rings.run's. */
-export const keyHostOf = (host: string) => host.toLowerCase().replace(/^(otc\.|launch\.|dex\.|terminal\.)/, "");
+export const keyHostOf = (host: string) => host.toLowerCase().replace(/^(otc\.|launch\.|dex\.|terminal\.|api\.)/, "");

@@ -27,7 +27,7 @@ test("the messages the wallet signs", () => {
 });
 
 test("every Rings site uses rings.run's keys", () => {
-  for (const host of ["rings.run", "otc.rings.run", "dex.rings.run", "launch.rings.run", "terminal.rings.run"]) assert.equal(keyHostOf(host), "rings.run");
+  for (const host of ["rings.run", "otc.rings.run", "dex.rings.run", "launch.rings.run", "terminal.rings.run", "api.rings.run"]) assert.equal(keyHostOf(host), "rings.run");
 });
 
 test("a short signature is refused", () => {
