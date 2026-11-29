@@ -1,7 +1,7 @@
 {
   "name": "@ringssol/sdk",
-  "version": "0.3.0",
-  "description": "Private balances, swaps, launches, bridging and liquidity on Rings, from Node.",
+  "version": "0.4.0",
+  "description": "Private balances, swaps, launches, bridging, liquidity and webhooks on Rings, from Node.",
   "license": "MIT",
   "type": "module",
   "main": "dist/index.js",
@@ -44,6 +44,7 @@
     "solana",
     "privacy",
     "rings",
-    "swap"
+    "swap",
+    "webhooks"
   ]
 }

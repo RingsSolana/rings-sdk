@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.0
+
+- `webhooks`: the account's webhooks for new and graduated Rings Launch coins (`create`, `list`, `remove`, `deliveries`, `test`, `enable`), and `verifyWebhook` to check a delivery's signature.
+- Signing in through `api.rings.run` opens the same account as rings.run.
+
 ## 0.3.0
 
 - `liquidity`: a coin's pools, positions on Meteora DLMM, DLMM Pro and DAMM v2 and on Raydium CLMM and CPMM (`add`, `positions`, `status`, `claim`, `close`), paid privately; `binOf` for price ranges.

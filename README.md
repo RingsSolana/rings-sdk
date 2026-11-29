@@ -1,6 +1,6 @@
 # @ringssol/sdk
 
-Private balances, swaps, coin launches, bridging and liquidity on [Rings](https://rings.run), from Node.
+Private balances, swaps, coin launches, bridging, liquidity and webhooks on [Rings](https://rings.run), from Node.
 
 A Rings account keeps coins in a private balance: what it holds and what it pays can't be read from the chain. This
 package signs in with a wallet's secret key and opens the same account that wallet has on rings.run.
@@ -41,9 +41,29 @@ Amounts are bigints in base units (lamports for SOL).
 - `liquidity.pools`, `liquidity.add`, `liquidity.close`, `liquidity.claim`: positions on Meteora (DLMM, DLMM Pro,
   DAMM v2) and Raydium (CLMM, CPMM) pools, paid privately and held by Rings for the account; closing or claiming
   pays back into the private balance. Ranges are given as prices; `binOf` turns a price into the pool's bin or tick.
+- `webhooks.create`, `webhooks.list`, `webhooks.remove`, `webhooks.deliveries`, `webhooks.test`, `webhooks.enable`:
+  the account's webhooks for new and graduated Rings Launch coins; `verifyWebhook` checks a delivery came from Rings.
 - `data`: public reads, no account needed: the Rings Launch board, one coin, the OTC desk's blocks and buy requests.
+  The same reads are served as JSON at https://api.rings.run/v1 (OpenAPI spec at `/v1/openapi.json`).
 
 The OTC desk comes in a later version.
+
+## Webhooks
+
+Rings posts each event as JSON to the webhook's https URL with a `rings-signature` header, `t=<unix time>,v1=<hex>`:
+an HMAC-SHA256 of `<t>.<body>` with the webhook's secret, which `webhooks.create` returns once.
+
+```ts
+import { verifyWebhook } from "@ringssol/sdk";
+
+// rawBody: the request body exactly as received
+if (!verifyWebhook(secret, rawBody, String(req.headers["rings-signature"] ?? ""))) return res.writeHead(401).end();
+```
+
+Answer with a 2xx within 8 seconds. A delivery that fails is tried again for about a day, and a webhook whose
+deliveries fail 15 events in a row turns off until `webhooks.enable`. An event can arrive twice: its `id` (also in the
+`rings-event-id` header) tells them apart. Events never name who launched or traded. `examples/webhooks.ts` is a
+complete receiver.
 
 ## Keys
 
