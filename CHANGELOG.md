@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.0
+
+- `liquidity`: a coin's pools, positions on Meteora DLMM, DLMM Pro and DAMM v2 and on Raydium CLMM and CPMM (`add`, `positions`, `status`, `claim`, `close`), paid privately; `binOf` for price ranges.
+
 ## 0.2.0
 
 - `launch`: launch a coin paid privately (`create`, `status`, `wait`, `refund`), the anti-vamp `shield` check, the creator's `rewards` and `claim`.

@@ -1,7 +1,7 @@
 {
   "name": "@ringssol/sdk",
-  "version": "0.2.0",
-  "description": "Private balances, swaps, launches and bridging on Rings, from Node.",
+  "version": "0.3.0",
+  "description": "Private balances, swaps, launches, bridging and liquidity on Rings, from Node.",
   "license": "MIT",
   "type": "module",
   "main": "dist/index.js",
@@ -36,7 +36,10 @@
     "typescript": "^5.9.3"
   },
   "homepage": "https://rings.run",
-  "repository": "github:RingsSolana/rings-sdk",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RingsSolana/rings-sdk.git"
+  },
   "keywords": [
     "solana",
     "privacy",

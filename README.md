@@ -1,6 +1,6 @@
 # @ringssol/sdk
 
-Private balances, swaps, coin launches and bridging on [Rings](https://rings.run), from Node.
+Private balances, swaps, coin launches, bridging and liquidity on [Rings](https://rings.run), from Node.
 
 A Rings account keeps coins in a private balance: what it holds and what it pays can't be read from the chain. This
 package signs in with a wallet's secret key and opens the same account that wallet has on rings.run.
@@ -38,9 +38,12 @@ Amounts are bigints in base units (lamports for SOL).
   `launch.rewards` and `launch.claim` cover the creator's share of the fees.
 - `bridge.out` sends SOL or USDC from the private balance to another chain; `bridge.in` brings coins in from EVM
   chains, NEAR or Zcash (you send the other chain's transaction yourself, Rings does the rest).
+- `liquidity.pools`, `liquidity.add`, `liquidity.close`, `liquidity.claim`: positions on Meteora (DLMM, DLMM Pro,
+  DAMM v2) and Raydium (CLMM, CPMM) pools, paid privately and held by Rings for the account; closing or claiming
+  pays back into the private balance. Ranges are given as prices; `binOf` turns a price into the pool's bin or tick.
 - `data`: public reads, no account needed: the Rings Launch board, one coin, the OTC desk's blocks and buy requests.
 
-Liquidity positions and the OTC desk come in later versions.
+The OTC desk comes in a later version.
 
 ## Keys
 
