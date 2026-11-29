@@ -1,7 +1,7 @@
 {
-  "name": "@ringsrun/sdk",
-  "version": "0.1.0",
-  "description": "Private balances and private swaps on Rings, from Node.",
+  "name": "@ringssol/sdk",
+  "version": "0.2.0",
+  "description": "Private balances, swaps, launches and bridging on Rings, from Node.",
   "license": "MIT",
   "type": "module",
   "main": "dist/index.js",
