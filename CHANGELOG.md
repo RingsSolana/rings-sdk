@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0
+
+- Webhooks for the account's own activity: `offer.received`, `deal.started`, `deal.funded`, `deal.sealed`, `deal.unwound` and `order.filled`, sent only to that account's webhooks.
+- `WebhookPayload` types each event's body.
+
 ## 0.4.0
 
 - `webhooks`: the account's webhooks for new and graduated Rings Launch coins (`create`, `list`, `remove`, `deliveries`, `test`, `enable`), and `verifyWebhook` to check a delivery's signature.

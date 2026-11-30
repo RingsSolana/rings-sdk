@@ -42,7 +42,8 @@ Amounts are bigints in base units (lamports for SOL).
   DAMM v2) and Raydium (CLMM, CPMM) pools, paid privately and held by Rings for the account; closing or claiming
   pays back into the private balance. Ranges are given as prices; `binOf` turns a price into the pool's bin or tick.
 - `webhooks.create`, `webhooks.list`, `webhooks.remove`, `webhooks.deliveries`, `webhooks.test`, `webhooks.enable`:
-  the account's webhooks for new and graduated Rings Launch coins; `verifyWebhook` checks a delivery came from Rings.
+  the account's webhooks for new and graduated Rings Launch coins and for its own offers, deals and orders;
+  `verifyWebhook` checks a delivery came from Rings.
 - `data`: public reads, no account needed: the Rings Launch board, one coin, the OTC desk's blocks and buy requests.
   The same reads are served as JSON at https://api.rings.run/v1 (OpenAPI spec at `/v1/openapi.json`).
 
@@ -60,9 +61,21 @@ import { verifyWebhook } from "@ringssol/sdk";
 if (!verifyWebhook(secret, rawBody, String(req.headers["rings-signature"] ?? ""))) return res.writeHead(401).end();
 ```
 
+Events:
+
+- `coin.launched`, `coin.graduated`: Rings Launch coins, for everyone.
+- `offer.received`: a first offer on one of your blocks, bidding closed on your sealed-bid auction, or an answer to
+  your buy request.
+- `deal.started`, `deal.funded`, `deal.sealed`, `deal.unwound` (called off or unwound): your OTC deals, with your
+  `role` in each.
+- `order.filled`: one of your DEX or terminal orders filled.
+
+Events about offers, deals and orders go only to the webhooks of the account they are about, and never name the other
+side. `WebhookPayload` types each event's body.
+
 Answer with a 2xx within 8 seconds. A delivery that fails is tried again for about a day, and a webhook whose
 deliveries fail 15 events in a row turns off until `webhooks.enable`. An event can arrive twice: its `id` (also in the
-`rings-event-id` header) tells them apart. Events never name who launched or traded. `examples/webhooks.ts` is a
+`rings-event-id` header) tells them apart. Events never name who launched, traded or dealt. `examples/webhooks.ts` is a
 complete receiver.
 
 ## Keys
