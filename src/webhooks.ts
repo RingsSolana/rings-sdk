@@ -1,7 +1,68 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { Api } from "./api.js";
 
-export type WebhookEvent = "coin.launched" | "coin.graduated";
+/** coin.* events are public; the others reach only the webhooks of the account they are about. */
+export type WebhookEvent = "coin.launched" | "coin.graduated" | "offer.received" | "deal.started" | "deal.funded" | "deal.sealed" | "deal.unwound" | "order.filled";
+
+type Side = "seller" | "buyer";
+/** role is the receiving account's side of the deal. */
+export interface DealEventData {
+  deal: string;
+  block: string;
+  mint: string;
+  symbol: string;
+  /** A part of a block sold in parts. */
+  part: boolean;
+  role: Side;
+}
+
+interface Envelope<T extends string, D> {
+  id: string;
+  type: T;
+  /** Unix seconds. */
+  created: number;
+  data: D;
+}
+
+export interface CoinEventData {
+  mint: string;
+  name: string;
+  symbol: string;
+  image: string | null;
+  venue: string | null;
+  mode: string | null;
+  pair: string | null;
+  pairMint: string | null;
+  url: string;
+  pool: string | null;
+  /** coin.launched: unix seconds. */
+  launchedAt?: number;
+  /** coin.graduated: unix seconds. */
+  graduatedAt?: number;
+}
+
+/** Amounts in base units; SOL is So11111111111111111111111111111111111111112. */
+export interface OrderEventData {
+  order: string;
+  kind: "limit" | "stop" | "dca" | "tpsl";
+  inputMint: string;
+  outputMint: string;
+  amountIn: string;
+  amountOut: string;
+  rounds: number;
+  /** tpsl only: the side that sold it. */
+  fired?: "tp" | "sl";
+}
+
+/** A delivery's JSON body, by event type. */
+export type WebhookPayload =
+  | Envelope<"coin.launched" | "coin.graduated", CoinEventData>
+  | Envelope<"offer.received", { kind: "offer" | "auction" | "answer"; block: string; mint: string; symbol: string; thread?: string; bids?: number }>
+  | Envelope<"deal.started" | "deal.sealed", DealEventData>
+  | Envelope<"deal.funded", DealEventData & { side: Side }>
+  | Envelope<"deal.unwound", DealEventData & { status: "unwound" | "cancelled" }>
+  | Envelope<"order.filled", OrderEventData>
+  | Envelope<"ping", { hook: string }>;
 
 export interface Webhook {
   id: string;
@@ -25,7 +86,7 @@ export interface Delivery {
   createdAt: string;
 }
 
-/** The account's webhooks for public Rings events. Rings signs every delivery; check it with verifyWebhook. */
+/** The account's webhooks: new coins, and the account's own offers, deals and orders. Rings signs every delivery; check it with verifyWebhook. */
 export class Webhooks {
   constructor(private readonly api: Api) {}
 
