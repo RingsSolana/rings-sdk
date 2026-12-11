@@ -1,6 +1,6 @@
 # @ringssol/sdk
 
-Private balances, swaps, coin launches, bridging, liquidity and webhooks on [Rings](https://rings.run), from Node.
+Private balances, swaps, perps, coin launches, bridging, liquidity and webhooks on [Rings](https://rings.run), from Node.
 
 A Rings account keeps coins in a private balance: what it holds and what it pays can't be read from the chain. This
 package signs in with a wallet's secret key and opens the same account that wallet has on rings.run.
@@ -33,14 +33,18 @@ Amounts are bigints in base units (lamports for SOL).
 - `dex.quote`, `dex.swap`: swaps over Jupiter's routes, paid and delivered privately. The quote shows Rings' network
   costs and its fee (0.25%).
 - `dex.order`, `dex.orders`, `dex.cancel`: limit, stop and DCA orders, run by Rings.
-- `launch.create`: launches a coin on Rings Launch (Meteora, Raydium LaunchLab or Pump.fun) from a one-time key,
-  paid privately; the first buy lands in the private balance. `launch.shield` checks a name and ticker first,
-  `launch.rewards` and `launch.claim` cover the creator's share of the fees.
+- `launch.create`: launches a coin on Rings Launch (Meteora or Raydium LaunchLab) from a one-time key, paid
+  privately; the first buy lands in the private balance, and the holders' share of the fees can be paid in a basket of
+  coins. `launch.shield` checks a name and ticker first, `launch.rewards` and `launch.claim` cover the creator's
+  share of the fees.
 - `bridge.out` sends SOL or USDC from the private balance to another chain; `bridge.in` brings coins in from EVM
   chains, NEAR or Zcash (you send the other chain's transaction yourself, Rings does the rest).
 - `liquidity.pools`, `liquidity.add`, `liquidity.close`, `liquidity.claim`: positions on Meteora (DLMM, DLMM Pro,
   DAMM v2) and Raydium (CLMM, CPMM) pools, paid privately and held by Rings for the account; closing or claiming
   pays back into the private balance. Ranges are given as prices; `binOf` turns a price into the pool's bin or tick.
+- `perps.order`, `perps.close`, `perps.cancel`, `perps.account`: perpetuals through the Rings pool on HyperEVM,
+  which trades on Hyperliquid from one shared account. `perps.fund` brings USDC in from the private balance and
+  `perps.withdraw` sends it back.
 - `webhooks.create`, `webhooks.list`, `webhooks.remove`, `webhooks.deliveries`, `webhooks.test`, `webhooks.enable`:
   the account's webhooks for new and graduated Rings Launch coins and for its own offers, deals and orders;
   `verifyWebhook` checks a delivery came from Rings.
@@ -78,10 +82,29 @@ deliveries fail 15 events in a row turns off until `webhooks.enable`. An event c
 `rings-event-id` header) tells them apart. Events never name who launched, traded or dealt. `examples/webhooks.ts` is a
 complete receiver.
 
+## Perps
+
+The pool account is the one the wallet has on dex.rings.run: its key comes from the wallet's signature of the same
+fixed message. Sizes are in coins and prices in dollars; USDC amounts are bigints with 6 decimals.
+
+```ts
+await rings.perps.fund("USDC", 25_000_000n); // 25 USDC from the private balance, deposited once it lands
+const long = await rings.perps.order({ coin: "SOL", side: "buy", size: 0.5 });
+await rings.perps.order({ coin: "SOL", side: "sell", size: 0.5, trigger: long.fill!.price * 0.9, reduceOnly: true }); // stop-loss
+console.log(await rings.perps.account());
+await rings.perps.close("SOL");
+```
+
+A market order goes into the pool's next batch and comes back filled or refused, at most 5% past Hyperliquid's mid
+unless `price` or `slippage` says otherwise. Orders with a `price` and `kind: "limit"`, or with a `trigger`, wait
+at Rings for up to 30 days. Cancelling one costs the pool's cancel fee, listed with its markets and limits in
+`perps.info()`. Funding from the private balance is mainnet only: on testnet, send test USDC to the account's address
+and call `perps.deposit()`. Testnet withdrawals pay that address.
+
 ## Keys
 
 The secret key never leaves your process. Signing in derives the account's keys locally from the wallet's signature
-over a fixed message; Rings only receives public keys. Keep that secret key safe, and never sign the Rings key
+over a fixed message, and the perps key from its signature of another; Rings only receives public keys. Keep that secret key safe, and never sign the Rings key
 message anywhere else: whoever has the signature can spend the private balance.
 
 ## License

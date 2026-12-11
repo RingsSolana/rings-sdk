@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.0
+
+- `perps`: perpetuals through the Rings pool on HyperEVM (`info`, `price`, `account`, `order`, `close`, `cancel`,
+  `wait`), funded from the private balance (`quoteFund`, `fund`, `deposit`) and back to it (`quoteWithdraw`,
+  `withdraw`). The pool account is the one the wallet has on dex.rings.run.
+- `launch.create` takes a `basket`: the holders' share paid in 2 to 10 coins, one per payout round in turn.
+- `launch.create` no longer offers Pump.fun.
+- `Shield`: `mint` and `until` are null while that coin's launch is still under way.
+- A $RINGS pair takes no holders', creator or burn share: all of it goes to the $RINGS flywheel.
+- `dex.order` prices the order for the route Jupiter takes at that moment, routes through other coins included, and
+  looks again if the route moves before Rings takes the order.
+
 ## 0.5.0
 
 - Webhooks for the account's own activity: `offer.received`, `deal.started`, `deal.funded`, `deal.sealed`, `deal.unwound` and `order.filled`, sent only to that account's webhooks.
