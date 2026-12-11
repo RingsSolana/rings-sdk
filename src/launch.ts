@@ -2,6 +2,7 @@ import type { Api } from "./api.js";
 import { SOL } from "./chain.js";
 import type { Payer } from "./dex.js";
 
+const WSOL = "So11111111111111111111111111111111111111112";
 const DONE = ["done", "failed", "refunded"];
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // Beyond the first buy and any shield fee, a launch costs the rent of the coin's accounts and its network fees.
@@ -19,15 +20,24 @@ export interface LaunchInput {
   image: Uint8Array;
   /** The coin it trades against, by ticker: SOL (the default), USDC, RINGS or another Rings Launch pair. */
   pair?: string;
-  venue?: "meteora" | "raydium" | "pump";
-  /** Meteora and LaunchLab: "liquidity" starts the curve deeper. */
+  /** Meteora (the default) or Raydium LaunchLab. */
+  venue?: "meteora" | "raydium";
+  /** "liquidity" starts the curve deeper. */
   mode?: "standard" | "liquidity";
   /** SOL to buy the coin with as it launches; the coins go to the private balance. */
   firstBuy?: bigint;
-  /** Shares of Rings' trading fee, in whole percents as basis points, together at most 5000: the coin's holders, its creator, and buyback-and-burn of the coin. */
+  /**
+   * Shares of Rings' trading fee, in whole percents as basis points, together at most 5000: the coin's holders, its
+   * creator, and buyback-and-burn of the coin. A $RINGS pair takes none: all of it goes to the $RINGS flywheel.
+   */
   holdersBps?: number;
   creatorBps?: number;
   burnBps?: number;
+  /**
+   * Pays the holders' share in these coins instead of SOL, one per payout round in turn: 2 to 10 mints from the
+   * launch pairs (`data.board()`), not $RINGS and not the coin itself. Needs holdersBps.
+   */
+  basket?: string[];
   /** Launch even though another coin shields this ticker or name, paying the shield fee. */
   overShield?: boolean;
 }
@@ -44,8 +54,8 @@ export interface LaunchState {
 }
 
 export interface Shield {
-  /** The coin that shields the name or ticker now, if any; `until` in Unix seconds, null while its launch is under way. */
-  shield: { mint: string; symbol: string; name: string; venue: string; until: number | null; matched: string } | null;
+  /** The coin that shields the name or ticker now, if any; `until` in Unix seconds; `mint` and `until` are null while its launch is under way. */
+  shield: { mint: string | null; symbol: string; name: string; venue: string; until: number | null; matched: string } | null;
   /** What launching over a shield costs, in lamports, all of it to the $RINGS flywheel. */
   fee: bigint;
   hours: number;
@@ -94,6 +104,7 @@ export class Launch {
       creatorBps: input.creatorBps ?? 0,
       burnBps: input.burnBps ?? 0,
       overShield: input.overShield ?? false,
+      ...(input.basket && { basket: input.basket.map((mint) => ({ mint: mint === SOL ? WSOL : mint })) }),
     });
     const price = BigInt(made.price);
     const shield = input.overShield ? (await this.shield(input.name, input.symbol)).fee : 0n;

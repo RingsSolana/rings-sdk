@@ -140,7 +140,7 @@ export class Liquidity {
     return this.wait(id, (p) => p.claimState === null, opts.timeoutMs);
   }
 
-  // Every coin is checked first, then SOL is paid first: a failed coin payment strands only the small SOL part.
+  // Every coin is checked and merged first, then SOL is paid first: a failed coin payment strands only the small SOL part.
   private async payAll(payTo: string, payments: { mint: string; amount: string }[]) {
     const want = new Map<string, bigint>();
     for (const p of payments) want.set(p.mint, (want.get(p.mint) ?? 0n) + BigInt(p.amount));
@@ -148,6 +148,7 @@ export class Liquidity {
       const have = await this.payer.holds(mint);
       if (have < amount) throw new Error(`The private balance holds ${have} of ${mint}, the payment needs ${amount}. Nothing was paid.`);
     }
+    await this.payer.ready(want);
     const paid: { signature: string; slot: string }[] = [];
     for (const p of [...payments].sort((a, b) => Number(b.mint === SOL) - Number(a.mint === SOL))) {
       const sent = await this.payer.pay(payTo, p.mint, BigInt(p.amount));

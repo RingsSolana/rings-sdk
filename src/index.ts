@@ -5,5 +5,6 @@ export type { Order, OrderInput, OrderKind, Quote, SwapState } from "./dex.js";
 export type { CreatorRewards, LaunchInput, LaunchState, Shield } from "./launch.js";
 export type { BridgeIn, BridgeInInput, BridgeOutInput, BridgeQuote, BridgeState } from "./bridge.js";
 export { binOf, type AddInput, type Pool, type PoolKind, type Position } from "./liquidity.js";
+export type { PerpsAccount, PerpsAction, PerpsInfo, PerpsMarket, PerpsOrder, PerpsOrderInput, PerpsPosition } from "./perps.js";
 export { verifyWebhook, type CoinEventData, type DealEventData, type Delivery, type OrderEventData, type Webhook, type WebhookEvent, type WebhookPayload } from "./webhooks.js";
 export * as data from "./data.js";

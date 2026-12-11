@@ -4,11 +4,12 @@ import { ShieldedAddress } from "@heliuslabs/spr";
 import { Api } from "./api.js";
 import { b64, base58, fromB64, fromBase58, utf8 } from "./codec.js";
 import { accountKeys, keyHostOf, keyMessage, loginMessage } from "./keys.js";
-import { FEE_FLOAT, SOL, addressOf, connect, decimalsOf, deposit, keypairOf, privateTransfer, publicSol, sendSol, sync, withdraw, type Client, type Network, type Sent } from "./chain.js";
+import { FEE_FLOAT, SOL, addressOf, connect, decimalsOf, deposit, keypairOf, mergeFor, plainUtxos, privateTransfer, publicSol, sendSol, sync, withdraw, type Client, type Network, type Sent } from "./chain.js";
 import { Dex, type Payer } from "./dex.js";
 import { Launch } from "./launch.js";
 import { Bridge } from "./bridge.js";
 import { Liquidity } from "./liquidity.js";
+import { PERPS_KEY_MESSAGE, Perps, perpsKey } from "./perps.js";
 import { Webhooks } from "./webhooks.js";
 
 export interface ConnectOptions {
@@ -32,6 +33,7 @@ export class Rings {
   readonly launch: Launch;
   readonly bridge: Bridge;
   readonly liquidity: Liquidity;
+  readonly perps: Perps;
   readonly webhooks: Webhooks;
 
   private constructor(
@@ -46,12 +48,16 @@ export class Rings {
       address: this.address,
       wallet,
       holds: async (mint) => (await this.balance([mint])).find((h) => h.mint === mint)?.amount ?? 0n,
+      ready: (want) => this.readyToPay(want),
       pay: (to, mint, amount) => this.payPrivately(to, mint, amount),
     };
     this.dex = new Dex(api, network, payer);
     this.launch = new Launch(api, payer);
     this.bridge = new Bridge(api, network, payer);
     this.liquidity = new Liquidity(api, payer);
+    const perpsSignature = ed25519.sign(utf8(PERPS_KEY_MESSAGE), seed);
+    this.perps = new Perps(api, network, payer, perpsKey(perpsSignature));
+    perpsSignature.fill(0);
     this.webhooks = new Webhooks(api);
   }
 
@@ -123,6 +129,18 @@ export class Rings {
     await this.mustHold(mint, amount);
     await this.keepFees();
     return privateTransfer(this.client, { seed: this.account, to: ShieldedAddress.fromBytes(fromB64(to)), mint: address(mint), amount });
+  }
+
+  // Before the first of several payments: a merge failing between them would strand the first with Rings.
+  private async readyToPay(want: ReadonlyMap<string, bigint>) {
+    const coins = [...want].map(([mint, amount]) => [address(mint), amount] as const);
+    const { wallet } = await sync(this.client, this.account, coins.map(([mint]) => mint));
+    for (const [mint, amount] of coins) {
+      const held = plainUtxos(wallet, mint, this.client.tree).reduce((t, e) => t + e.utxo.amount, 0n);
+      if (held < amount) throw new Error(`The private balance can spend ${held} of ${mint}, the payment needs ${amount}. Nothing was paid.`);
+    }
+    await this.keepFees();
+    for (const [mint, amount] of coins) await mergeFor(this.client, this.account, mint, amount);
   }
 
   private async mustHold(mint: string, amount: bigint) {

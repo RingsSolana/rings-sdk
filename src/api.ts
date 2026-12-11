@@ -21,8 +21,8 @@ export class Api {
     return new URL(this.base).host;
   }
 
-  get<T>(path: string): Promise<T> {
-    return this.call<T>("GET", path);
+  get<T>(path: string, headers?: Record<string, string>): Promise<T> {
+    return this.call<T>("GET", path, undefined, headers);
   }
 
   post<T>(path: string, body: unknown = {}): Promise<T> {
@@ -33,10 +33,10 @@ export class Api {
     return this.call<T>("DELETE", path);
   }
 
-  private async call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  private async call<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<T> {
     const res = await fetch(this.base + path, {
       method,
-      headers: { "content-type": "application/json", ...(this.cookie && { cookie: this.cookie }) },
+      headers: { "content-type": "application/json", ...(this.cookie && { cookie: this.cookie }), ...headers },
       body: body === undefined ? undefined : json(body),
     });
     const cookie = res.headers.get("set-cookie");

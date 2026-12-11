@@ -28,12 +28,13 @@ import {
   syncWallet,
   type Bytes32,
   type ShieldedAddress,
+  type WalletUtxo,
 } from "@heliuslabs/spr";
 import { getAssociatedTokenAddress, getSplAssetRegistryAddress, getSplAssetVaultAddress } from "@heliuslabs/spr/addresses";
 import { SignedTeePolicy } from "@heliuslabs/spr/client";
 import { getCreateAssociatedTokenAccountInstructionAsync, getCreateSplInterfaceInstructionAsync } from "@heliuslabs/spr/instructions";
-import { DepositAsset, TransactWithdrawal, decodeSplAssetRegistry, depositInstruction, transactInstruction } from "@heliuslabs/spr/interface";
-import { AssetRegistry, ConfidentialTransfer, ProofInputUtxo, WithdrawalTarget } from "@heliuslabs/spr/transaction";
+import { DepositAsset, TransactWithdrawal, decodeSplAssetRegistry, depositInstruction, selectSppShape, transactInstruction } from "@heliuslabs/spr/interface";
+import { AssetRegistry, ConfidentialTransfer, ProofInputUtxo, WithdrawalTarget, type Utxo } from "@heliuslabs/spr/transaction";
 import { base58 } from "./codec.js";
 
 export type Network = "mainnet" | "devnet";
@@ -150,7 +151,10 @@ interface Ledger {
 }
 const ledgers = new Map<string, Ledger>();
 
-export async function sync(client: Client, seed: Uint8Array, mints: Address[] = []) {
+// With a slot: the sync waits (400 ms steps, up to 30 s) until the indexer has reached it, so a send that landed there counts.
+const seenAt = (slot?: bigint) => (slot === undefined ? {} : { config: { requireSlot: slot, retry: { numRetries: 75, delayMs: 400n, maxDelayMs: 400n } } });
+
+export async function sync(client: Client, seed: Uint8Array, mints: Address[] = [], requireSlot?: bigint) {
   const id = `${String(client.tree)}:${addressOf(seed)}`;
   let ledger = ledgers.get(id);
   if (!ledger) {
@@ -170,7 +174,7 @@ export async function sync(client: Client, seed: Uint8Array, mints: Address[] = 
       }
     });
     if (missing.length) for (const [assetId, mint] of (await registryOf(client, missing)).entries()) if (mint !== SOL_MINT) wallet.ensureAsset(assetId, mint);
-    await syncWallet({ wallet, keys: LocalKeys.fromKeypair(keypair, client.proofService), client: client as never });
+    await syncWallet({ wallet, keys: LocalKeys.fromKeypair(keypair, client.proofService), client: client as never, ...seenAt(requireSlot) });
   });
   ledger.queue = run.catch(() => undefined);
   await run;
@@ -222,11 +226,77 @@ export async function deposit(client: Client, input: { fromSeed: Uint8Array; to:
   return send(client, signed(compile(0, from, await lifetime(client), instructions), [input.fromSeed]));
 }
 
+type Synced = Awaited<ReturnType<typeof sync>>;
+
+/** UTXOs one spend proves at most: the (24, 2) shape, a payment and its change. */
+export const SPEND_INPUTS = 24;
+/** UTXOs one merge turns into a single one. */
+export const MERGE_INPUTS = 24;
+/** Merges one spend may make first; each leaves 23 fewer UTXOs. */
+const MERGE_ROUNDS = 4;
+
+/** Unspent UTXOs of `mint` the default rail proves as they are: no ring, no data, in the client's tree. */
+export function plainUtxos(wallet: Wallet, mint: Address, tree: Address): WalletUtxo[] {
+  return wallet
+    .utxos()
+    .filter((e) => !e.spent && e.utxo.asset === mint && e.utxo.ringProgramId === undefined && e.dataHash === undefined && e.ringDataHash === undefined && e.utxo.data.isEmpty() && e.outputContext.tree === tree);
+}
+
+/** Largest positive amounts until `need` is covered, then the smallest rest (zero first) up to the shape holding one more; else `merge` or `short`. */
+export function pickInputs(amounts: readonly bigint[], need: bigint): { use: number[] } | { merge: number[] } | { short: bigint } {
+  const all = amounts.map((_, i) => i);
+  const order = (dir: 1 | -1) => (a: number, b: number) => (amounts[a]! < amounts[b]! ? -dir : amounts[a]! > amounts[b]! ? dir : a - b);
+  const positive = all.filter((i) => amounts[i]! > 0n).sort(order(-1));
+  let sum = 0n;
+  for (let n = 1; n <= Math.min(SPEND_INPUTS, positive.length); n++) {
+    sum += amounts[positive[n - 1]!]!;
+    if (sum < need) continue;
+    const use = positive.slice(0, n);
+    const taken = new Set(use);
+    const room = n < SPEND_INPUTS ? Math.min(SPEND_INPUTS, selectSppShape(n + 1, 2).inputs) - n : 0;
+    return { use: [...use, ...all.filter((i) => !taken.has(i)).sort(order(1)).slice(0, room)] };
+  }
+  const total = positive.reduce((t, i) => t + amounts[i]!, 0n);
+  return positive.length && total >= need ? { merge: positive.slice(0, MERGE_INPUTS) } : { short: total };
+}
+
+/** The key's balance and the UTXOs a spend of `amount` takes, merged first (at most MERGE_ROUNDS times) when too many are needed. */
+async function spendInputs(client: Client, seed: Uint8Array, mint: Address, amount: bigint) {
+  let synced = await sync(client, seed, [mint]);
+  for (let merged = 0; ; merged++) {
+    const coins = plainUtxos(synced.wallet, mint, client.tree);
+    const pick = pickInputs(coins.map((e) => e.utxo.amount), amount);
+    if ("use" in pick) return { ...synced, utxos: pick.use.map((i) => coins[i]!.utxo), merged };
+    if ("short" in pick) throw new Error(pick.short === 0n ? `no private balance in ${mint}` : `the private balance holds ${pick.short} of ${mint}, ${amount} needed`);
+    if (merged === MERGE_ROUNDS) throw new Error(`the private balance in ${mint} is split into too many UTXOs: ${MERGE_ROUNDS} merges were not enough, try again`);
+    try {
+      synced = await sync(client, seed, [mint], await merge(client, seed, mint, synced, pick.merge.map((i) => coins[i]!.utxo)));
+    } catch (e) {
+      // Not the payment's own error: the payment was never sent.
+      throw new Error(`merging the private balance's ${mint} UTXOs failed, so the payment was not sent: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
+    }
+  }
+}
+
+/** Merges, paying nothing, until `amount` of `mint` fits one spend: before the first of several payments. Returns the merges made. */
+export async function mergeFor(client: Client, seed: Uint8Array, mint: Address, amount: bigint): Promise<number> {
+  return (await spendInputs(client, seed, mint, amount)).merged;
+}
+
+/** One transfer of `utxos` to their own key as a single UTXO, the key paying its fee; returns the slot it landed in. */
+async function merge(client: Client, seed: Uint8Array, mint: Address, { keypair, registry }: Synced, utxos: readonly Utxo[]): Promise<bigint> {
+  const payer = addressOf(seed);
+  const self = keypair.shieldedAddress();
+  const t = new ConfidentialTransfer(self, utxos.map((u) => ProofInputUtxo.fromKeypair(u, keypair)), payer);
+  t.send(self, mint, utxos.reduce((sum, u) => sum + u.amount, 0n));
+  const data = await client.proveTransact(t.sign(keypair, registry), [keypair]);
+  const ix = await transactInstruction({ payer: createNoopSigner(payer), ownerSigners: [createNoopSigner(payer)], inputTree: client.tree, outputTree: client.tree, data });
+  return (await send(client, signed(compile(1, payer, await lifetime(client), [ix]), [seed]))).slot;
+}
+
 /** From a key's private balance to another shielded address, the key paying its own network fee. */
 export async function privateTransfer(client: Client, input: { seed: Uint8Array; to: ShieldedAddress; mint: Address; amount: bigint }): Promise<Sent> {
-  const { wallet, keypair, registry } = await sync(client, input.seed, [input.mint]);
-  const utxos = wallet.balance(input.mint).utxos;
-  if (utxos.length === 0) throw new Error(`no private balance in ${input.mint}`);
+  const { keypair, registry, utxos } = await spendInputs(client, input.seed, input.mint, input.amount);
   const payer = addressOf(input.seed);
   const t = new ConfidentialTransfer(keypair.shieldedAddress(), utxos.map((u) => ProofInputUtxo.fromKeypair(u, keypair)), payer);
   t.send(input.to, input.mint, input.amount);
@@ -237,9 +307,7 @@ export async function privateTransfer(client: Client, input: { seed: Uint8Array;
 
 /** From a key's private balance to a public address (SOL) or its token account (opened when missing). */
 export async function withdraw(client: Client, input: { seed: Uint8Array; to: Address; mint: Address; amount: bigint }): Promise<Sent> {
-  const { wallet, keypair, registry } = await sync(client, input.seed, [input.mint]);
-  const utxos = wallet.balance(input.mint).utxos;
-  if (utxos.length === 0) throw new Error(`no private balance in ${input.mint}`);
+  const { keypair, registry, utxos } = await spendInputs(client, input.seed, input.mint, input.amount);
   const payer = addressOf(input.seed);
   const t = new ConfidentialTransfer(keypair.shieldedAddress(), utxos.map((u) => ProofInputUtxo.fromKeypair(u, keypair)), payer);
   const pre: Instruction[] = [];
