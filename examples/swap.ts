@@ -1,4 +1,4 @@
-// Buys a coin with SOL from the private balance, privately.
+// buy a token with SOL from the private balance
 //   WALLET_SECRET=... HELIUS_KEY=... [RINGS_NETWORK=devnet RINGS_API=...] npx tsx examples/swap.ts <mint> <lamports>
 import { Rings, SOL } from "../src/index.js";
 

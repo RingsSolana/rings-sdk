@@ -3,8 +3,8 @@ import { hkdf } from "@noble/hashes/hkdf";
 import { sha256 } from "@noble/hashes/sha2";
 import { utf8 } from "./codec.js";
 
-// Both messages must match the ones rings.run asks wallets to sign, byte for byte: the same wallet then opens the same
-// Rings account and private balance here and on the site.
+// must match the messages rings.run asks wallets to sign byte for byte, otherwise the same wallet gets a different
+// account and private balance here than on the site
 
 export function keyMessage(domain: string, wallet: string): string {
   return [
@@ -35,13 +35,13 @@ export function loginMessage(f: { domain: string; wallet: string; nonce: string;
 }
 
 export interface AccountKeys {
-  /** Seed of the key that owns the private balance. */
+  /** seed of the key that owns the private balance */
   account: Uint8Array;
   x25519Public: Uint8Array;
   edPublic: Uint8Array;
 }
 
-/** The account's keys from the wallet's signature over keyMessage. */
+/** Account keys from the wallet's signature of keyMessage(). */
 export function accountKeys(wallet: string, signature: Uint8Array): AccountKeys {
   if (signature.length !== 64) throw new Error("expected a 64-byte Ed25519 signature");
   const root = hkdf(sha256, signature, utf8("rings/root/v1"), utf8(wallet), 32);
@@ -53,5 +53,5 @@ export function accountKeys(wallet: string, signature: Uint8Array): AccountKeys 
   };
 }
 
-/** The site whose keys a host uses: the Rings sites all share rings.run's. */
+// all the rings subdomains use rings.run's keys
 export const keyHostOf = (host: string) => host.toLowerCase().replace(/^(otc\.|launch\.|dex\.|terminal\.|api\.)/, "");

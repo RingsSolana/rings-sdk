@@ -1,5 +1,4 @@
-// Adds a webhook for new coins and for the account's own deals and orders, and serves it, checking every delivery
-// against the webhook's secret.
+// adds a webhook for new coins and your own deals/orders, then serves it and checks every delivery's signature
 //   WALLET_SECRET=... HELIUS_KEY=... HOOK_URL=https://your.server/rings [PORT=8080] npx tsx examples/webhooks.ts
 import { createServer } from "node:http";
 import { Rings, verifyWebhook, type WebhookPayload } from "../src/index.js";

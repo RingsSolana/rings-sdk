@@ -1,4 +1,4 @@
-// Adds liquidity to a coin's fullest pool around its price, paid from the private balance; prints the position.
+// add liquidity around the price in the token's deepest pool and print the position
 //   WALLET_SECRET=... HELIUS_KEY=... [RINGS_NETWORK=devnet RINGS_API=...] npx tsx examples/liquidity.ts <mint> <coin units> <quote units>
 import { Rings } from "../src/index.js";
 
@@ -17,7 +17,7 @@ const pool = pools.sort((a, b) => b.quoteReserve - a.quoteReserve)[0];
 if (!pool) throw new Error("no pool for that coin");
 console.log(`${pool.kind} pool ${pool.address}, price ${pool.price} ${pool.quoteSymbol}`);
 
-// 20% either side of the price; full-range pools (DAMM v2, CPMM) ignore it.
+// +-20% around the price, full range pools (DAMM v2, CPMM) ignore it
 const position = await rings.liquidity.add({ pool, mint, tokenIn: BigInt(tokenIn), quoteIn: BigInt(quoteIn), range: [pool.price * 0.8, pool.price * 1.2] });
 console.log(`position ${position.id} is ${position.state}`);
 process.exit(0);

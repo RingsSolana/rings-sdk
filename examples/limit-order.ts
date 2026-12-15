@@ -1,4 +1,4 @@
-// Sells a coin for SOL once it would give at least <minLamports>, within a day.
+// sell a token for SOL once it gives at least <minLamports>, open for a day
 //   WALLET_SECRET=... HELIUS_KEY=... [RINGS_NETWORK=devnet RINGS_API=...] npx tsx examples/limit-order.ts <mint> <amount> <minLamports>
 import { Rings, SOL } from "../src/index.js";
 

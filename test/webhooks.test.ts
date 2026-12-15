@@ -1,4 +1,4 @@
-// The expected signature below was made with rings.run's own signing code.
+// expected signature was made with rings.run's signing code
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { test } from "node:test";
@@ -10,19 +10,19 @@ const header = "t=1795470000,v1=83eb70354544eb9b4e7c6a84e6a9fc21fd7d4f3b07361623
 const signed = (t: number) => `t=${t},v1=${createHmac("sha256", secret).update(`${t}.${body}`).digest("hex")}`;
 const now = () => Math.floor(Date.now() / 1000);
 
-test("a delivery signed by Rings", () => {
+test("valid delivery", () => {
   assert.equal(verifyWebhook(secret, body, header, Infinity), true);
   assert.equal(verifyWebhook(secret, body, signed(now())), true);
 });
 
-test("a changed body, another secret or an old signature", () => {
+test("changed body, wrong secret, old signature", () => {
   assert.equal(verifyWebhook(secret, body.replace("OUROBOROS", "OUROBOROT"), header, Infinity), false);
   assert.equal(verifyWebhook("whsec_another", body, header, Infinity), false);
   assert.equal(verifyWebhook(secret, body, signed(now() - 600)), false);
   assert.equal(verifyWebhook(secret, body, header), false);
 });
 
-test("a malformed header", () => {
+test("malformed header", () => {
   for (const h of ["", "t=1795470000", "v1=83eb70354544eb9b", `t=x,v1=${"0".repeat(64)}`, `t=1795470000,v1=${"z".repeat(64)}`]) {
     assert.equal(verifyWebhook(secret, body, h, Infinity), false);
   }

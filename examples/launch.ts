@@ -1,4 +1,4 @@
-// Launches a coin on Rings Launch with a small first buy, paid from the private balance.
+// launch a coin with a small first buy, paid from the private balance
 //   WALLET_SECRET=... HELIUS_KEY=... [RINGS_NETWORK=devnet RINGS_API=...] npx tsx examples/launch.ts <name> <ticker> <picture.png>
 import { readFileSync } from "node:fs";
 import { Rings } from "../src/index.js";

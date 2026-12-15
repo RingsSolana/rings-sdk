@@ -1,5 +1,5 @@
-// Bridging through the SDK on a devnet copy of Rings, where the other chain is a stand-in: out (paid privately,
-// delivered by the stand-in) and in (the stand-in's arrival is a transfer to the bridge's key, made here).
+// bridge out + in through the sdk on a devnet copy of rings. the other chain is a stand-in: out is delivered by it,
+// in is a transfer to the bridge's key made from here
 //   RINGS_SECRET=<base58 secret key> HELIUS_KEY=<key> RINGS_API=<devnet copy> npx tsx test/devnet-bridge.ts
 import { randomBytes } from "node:crypto";
 import { Rings, SOL } from "../src/index.js";
@@ -21,7 +21,7 @@ const evm = `0x${randomBytes(20).toString("hex")}`;
 const ARBITRUM_USDC = "0xaf88d065e77c8cC2239327C5EDb3A432268e5831";
 const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 
-// Enough in the private balance for both directions: a bridge out of 0.02 SOL with its costs, and the stand-in arrival.
+// enough for both directions: 0.02 SOL out plus costs, and the stand-in arrival
 async function topUp(least: bigint) {
   const have = await held();
   if (have >= least) return;
@@ -51,7 +51,7 @@ await topUp(20_000_000n);
 
 const bi = await rings.bridge.in({ fromChain: 8453, fromToken: BASE_USDC, amount: 5_000_000n, from: evm, arrive: "SOL" });
 check(/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(bi.key) && Boolean(bi.tx), "bridge in: a one-time key to arrive at, and the transaction for the wallet there", bi.key);
-// The stand-in for the other chain's delivery: SOL reaching the bridge's key.
+// stand-in for the other chain delivering: SOL to the bridge key
 await rings.withdraw(SOL, 15_000_000n, bi.key);
 const start = await held();
 await rings.bridge.sent(bi.id, `0x${randomBytes(32).toString("hex")}`);

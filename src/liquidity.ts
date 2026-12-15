@@ -4,13 +4,13 @@ import type { Payer } from "./dex.js";
 
 const WSOL = "So11111111111111111111111111111111111111112";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-// What a position costs Rings to open, in SOL: network fees and the rent of its accounts (the rent comes back at close).
+// network fees + account rent for opening a position (rent comes back on close)
 const MAX_COSTS = 150_000_000n;
 const isSol = (m: string) => m === SOL || m === WSOL;
 
 export type PoolKind = "dlmm" | "pro" | "damm" | "clmm" | "cpmm";
 
-/** A pool a coin trades in, as Rings reads it from the chain. Prices are in the quote coin, per whole coin. */
+/** A pool as Rings reads it from chain. Prices are in the quote coin per whole token. */
 export interface Pool {
   address: string;
   kind: PoolKind;
@@ -34,7 +34,7 @@ export interface Position {
   id: string;
   kind: string;
   poolKind: PoolKind;
-  /** quoted, paid, funded, then open; closing, then done once everything is back in the private balance. */
+  /** quoted -> paid -> funded -> open, then closing -> done once everything is back in the private balance */
   state: string;
   outcome: string | null;
   pool: string;
@@ -43,26 +43,26 @@ export interface Position {
   bins: number[] | null;
   tokenIn: string;
   quoteIn: string;
-  /** A fee claim under way; null when there is none. */
+  /** null when no claim is running */
   claimState: string | null;
   [field: string]: unknown;
 }
 
 export interface AddInput {
   pool: Pool;
-  /** The coin of the pair (not the quote coin). */
+  /** the token, not the quote coin */
   mint: string;
   tokenIn?: bigint;
   quoteIn?: bigint;
-  /** DLMM, DLMM Pro and Raydium CLMM: the price range, in quote coin per whole coin. */
+  /** DLMM, DLMM Pro, Raydium CLMM: price range in quote coin per whole token */
   range?: [number, number];
-  /** DLMM and DLMM Pro: how the liquidity spreads over the range. */
+  /** DLMM / DLMM Pro only */
   shape?: "spot" | "curve" | "bidask";
-  /** DAMM v2 and CPMM: pay in the quote coin only, half swapped into the coin first. */
+  /** DAMM v2 / CPMM: pay in the quote coin only, half gets swapped into the token first */
   zap?: boolean;
 }
 
-/** The bin (DLMM) or tick on the pool's spacing (DLMM Pro, Raydium CLMM) that a price falls in. */
+/** Bin (DLMM) or tick on the pool's spacing (DLMM Pro, Raydium CLMM) for a price. */
 export function binOf(pool: Pool, price: number): number {
   const ticks = pool.kind === "pro" || pool.kind === "clmm";
   const step = ticks ? Math.max(1, pool.tickSpacing ?? 1) : 1;
@@ -77,12 +77,12 @@ export class Liquidity {
     private readonly payer: Payer,
   ) {}
 
-  /** The pools a coin trades in on Meteora and Raydium. */
+  /** Meteora and Raydium pools for a token. */
   async pools(mint: string): Promise<Pool[]> {
     return (await this.api.get<{ pools?: Pool[] }>(`/api/dex/coin?mint=${mint}&part=facts`)).pools ?? [];
   }
 
-  /** Adds liquidity to a pool, paid privately; waits until the position is open. Rings holds it for this account. */
+  /** Open a position, paid privately. Rings holds it for the account. Resolves once it's open. */
   async add(input: AddInput, opts: { timeoutMs?: number } = {}): Promise<Position> {
     const { pool } = input;
     const tokenIn = input.tokenIn ?? 0n;
@@ -102,7 +102,7 @@ export class Liquidity {
       zapIn: input.zap === true,
       deliverTo: this.payer.address,
     });
-    // The coin and the quote coin exactly as asked, and SOL for the costs.
+    // exact token + quote amounts as asked, plus SOL for the costs
     const total = new Map<string, bigint>();
     for (const p of made.payments) total.set(p.mint, (total.get(p.mint) ?? 0n) + BigInt(p.amount));
     const quoteSol = isSol(pool.quoteMint);
@@ -115,7 +115,7 @@ export class Liquidity {
     return this.wait(made.id, (p) => ["open", "done", "failed"].includes(p.state), opts.timeoutMs);
   }
 
-  /** This account's positions, and any asked for by id. */
+  /** The account's positions, plus any extra ids you pass. */
   async positions(ids: string[] = []): Promise<Position[]> {
     return (await this.api.get<{ items: Position[] }>(`/api/dex/lp${ids.length ? `?ids=${ids.join(",")}` : ""}`)).items;
   }
@@ -124,13 +124,13 @@ export class Liquidity {
     return this.api.get<Position>(`/api/dex/lp/${id}`);
   }
 
-  /** Closes a position: what it holds, fees included, comes back to the private balance. */
+  /** Close a position, everything in it (fees included) goes back to the private balance. */
   async close(id: string, opts: { timeoutMs?: number } = {}): Promise<Position> {
     await this.api.post(`/api/dex/lp/${id}`, { action: "close" });
     return this.wait(id, (p) => ["done", "failed"].includes(p.state), opts.timeoutMs);
   }
 
-  /** Takes a position's fees into the private balance and leaves it open. Rings first says what the claim costs. */
+  /** Claims fees into the private balance and leaves the position open. Rings quotes the claim cost first. */
   async claim(id: string, opts: { timeoutMs?: number } = {}): Promise<Position> {
     const asked = await this.api.post<{ payTo: string; payments: { mint: string; amount: string }[] }>(`/api/dex/lp/${id}`, { action: "claim" });
     const sol = asked.payments.reduce((t, p) => t + (p.mint === SOL ? BigInt(p.amount) : 0n), 0n);
@@ -140,7 +140,7 @@ export class Liquidity {
     return this.wait(id, (p) => p.claimState === null, opts.timeoutMs);
   }
 
-  // Every coin is checked and merged first, then SOL is paid first: a failed coin payment strands only the small SOL part.
+  // same as Dex.payAll
   private async payAll(payTo: string, payments: { mint: string; amount: string }[]) {
     const want = new Map<string, bigint>();
     for (const p of payments) want.set(p.mint, (want.get(p.mint) ?? 0n) + BigInt(p.amount));
@@ -157,7 +157,6 @@ export class Liquidity {
     return paid;
   }
 
-  // Rings answers 409 until its node has seen the payments.
   private async tell(path: string, action: string, payments: { signature: string; slot: string }[]) {
     for (let i = 1; ; i++) {
       try {

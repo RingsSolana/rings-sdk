@@ -4,32 +4,29 @@ import type { Payer } from "./dex.js";
 
 const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-// A bridge-out's own costs on Solana (its accounts and fees); what they don't use comes back.
+// max solana side cost of a bridge out (accounts + fees), whatever isn't used is refunded
 const MAX_COSTS = 50_000_000n;
 
 export interface BridgeOutInput {
-  /** What leaves the private balance. */
   coin: "SOL" | "USDC";
   amount: bigint;
-  /** The chain it goes to, as listed by routes(). */
+  /** as listed by routes() */
   toChain: number | string;
-  /** The coin it arrives as, by its address on that chain. */
+  /** token address on the destination chain */
   toToken: string;
-  /** Your address on that chain. */
   to: string;
   slippageBps?: number;
 }
 
 export interface BridgeInInput {
-  /** The chain it comes from, as listed by routes(). */
+  /** see routes() */
   fromChain: number | string;
   fromToken: string;
   amount: bigint;
-  /** EVM chains: the wallet that sends it. */
+  /** EVM only, the wallet sending it */
   from?: string;
-  /** NEAR and Zcash: where it goes back if the bridge can't deliver. */
+  /** NEAR / Zcash: refund adress if the bridge can't deliver */
   refundTo?: string;
-  /** What arrives in the private balance. */
   arrive: "SOL" | "USDC";
   slippageBps?: number;
 }
@@ -45,12 +42,12 @@ export interface BridgeQuote {
 
 export interface BridgeIn {
   id: string;
-  /** The one-time Solana key the coins arrive at before Rings moves them into the private balance. */
+  /** one-time solana key the funds land on before Rings moves them into the private balance */
   key: string;
-  /** EVM chains: the transaction for your wallet there to send, after the approval when the coin needs one. */
+  /** EVM: tx for your wallet to send (after the token approval, if one is needed) */
   tx?: unknown;
   approval?: unknown;
-  /** NEAR and Zcash: send exactly this, to this address, before the deadline. */
+  /** NEAR / Zcash: send exactly this amount to this address before the deadline */
   deposit?: { address: string; memo?: string | null; amount: string; symbol: string; decimals: number; deadline: string };
   quote: BridgeQuote;
 }
@@ -78,13 +75,13 @@ export interface OutMade {
   fee?: string;
 }
 
-/** Pays a bridge-out Rings made, once sure it asks for `amount` of the coin and Solana costs only. */
+// pays for a bridge out rings made, after checking it only asks for `amount` of the coin + solana costs
 export async function payOut(api: Api, network: Network, payer: Payer, made: OutMade, coin: "SOL" | "USDC", amount: bigint): Promise<void> {
   const total = new Map<string, bigint>();
   for (const p of made.payments) total.set(p.mint, (total.get(p.mint) ?? 0n) + BigInt(p.amount));
   const costs = (total.get(SOL) ?? 0n) - (coin === "SOL" ? amount : 0n);
   const fee = BigInt(made.fee ?? "0");
-  // USDC: the one coin besides SOL, exactly the amount (devnet's USDC is a test mint of its own).
+  // USDC is the only other coin allowed, for exactly the amount (devnet has its own test mint)
   const coins = [...total.keys()].filter((m) => m !== SOL);
   const coinOk = coin === "SOL" ? coins.length === 0 : coins.length === 1 && total.get(coins[0]!) === amount && (network !== "mainnet" || coins[0] === USDC);
   if (!coinOk || costs < 0n || costs > fee + MAX_COSTS) throw new Error("Rings asked for an unexpected payment. Nothing was paid.");
@@ -116,7 +113,7 @@ export class Bridge {
     private readonly payer: Payer,
   ) {}
 
-  /** The chains and coins Rings bridges from and to. */
+  /** Chains and tokens you can bridge from and to. */
   routes(): Promise<{ chains: unknown[]; dests: string[] }> {
     return this.api.get("/api/dex/bridge");
   }
@@ -125,7 +122,7 @@ export class Bridge {
     return quoteOf(await this.api.post("/api/dex/bridge/out/quote", this.outBody(o)));
   }
 
-  /** Sends coins from the private balance to another chain, paid privately, and waits until they're delivered there. */
+  /** Bridge SOL or USDC from the private balance to another chain, resolves once it's delivered. */
   async out(o: BridgeOutInput, opts: { timeoutMs?: number } = {}): Promise<BridgeState> {
     const made = await this.api.post<OutMade>("/api/dex/bridge/out", { ...this.outBody(o), deliverTo: this.payer.address });
     await payOut(this.api, this.network, this.payer, made, o.coin, o.amount);
@@ -137,8 +134,8 @@ export class Bridge {
   }
 
   /**
-   * Starts bringing coins in from another chain. Nothing moves yet: send `tx` from your wallet on that chain (or the
-   * deposit, from NEAR or Zcash), then call sent() with its hash.
+   * Starts a bridge in. Nothing moves until you send `tx` from your wallet on the other chain (or make the deposit for
+   * NEAR / Zcash) and then call sent() with the hash.
    */
   async in(i: BridgeInInput): Promise<BridgeIn> {
     const r = await this.api.post<BridgeIn & { quote: Parameters<typeof quoteOf>[0] }>("/api/dex/bridge", {
@@ -154,7 +151,7 @@ export class Bridge {
     return { ...r, quote: quoteOf(r.quote) };
   }
 
-  /** Tells Rings the source chain's transaction went out, so it follows it. */
+  /** Tell Rings the source chain tx went out so it can follow it. */
   async sent(id: string, txHash: string): Promise<void> {
     await this.api.post(`/api/dex/bridge/${id}`, { action: "sent", txHash });
   }
@@ -163,7 +160,7 @@ export class Bridge {
     return this.api.get<BridgeState>(`/api/dex/bridge/${id}`);
   }
 
-  /** Waits until a bridge-in has reached the private balance, or ended otherwise. */
+  /** Waits for a bridge in to reach the private balance (or fail). */
   waitIn(id: string, timeoutMs?: number): Promise<BridgeState> {
     return this.wait(`/api/dex/bridge/${id}`, ["done", "failed", "refunded", "expired"], timeoutMs);
   }

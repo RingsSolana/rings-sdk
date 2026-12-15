@@ -1,6 +1,5 @@
-// Launches a coin on a devnet copy of Rings through the SDK, with a first buy and a creator share, and with BASKET a
-// holders' share paid in those coins. VENUE=raydium launches on LaunchLab instead of Meteora. Spends about 0.04 devnet
-// SOL from the test wallet's private balance.
+// launch a coin on a devnet copy of rings with a first buy and creator share. BASKET pays the holders' share in those
+// coins, VENUE=raydium launches on LaunchLab instead of meteora. uses about 0.04 devnet SOL from the private balance
 //   RINGS_SECRET=<base58 secret key> HELIUS_KEY=<key> RINGS_API=<devnet copy> IMAGE=<png> [OTHER_SECRET=<another wallet>]
 //   [BASKET=<mint,mint,...>] [VENUE=raydium] npx tsx test/devnet-launch.ts
 import { readFileSync } from "node:fs";

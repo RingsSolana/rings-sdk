@@ -11,7 +11,7 @@ export class RingsError extends Error {
 
 const json = (value: unknown) => JSON.stringify(value, (_, v) => (typeof v === "bigint" ? v.toString() : v));
 
-/** The Rings API, holding the session cookie the way a browser would. */
+// keeps the session cookie between requests, like a browser would
 export class Api {
   private cookie = "";
 

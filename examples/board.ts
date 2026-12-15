@@ -1,4 +1,4 @@
-// The first ten coins of the Rings Launch board. No account needed.
+// first 10 coins on the Rings Launch board, no account needed
 //   npx tsx examples/board.ts
 import { data } from "../src/index.js";
 

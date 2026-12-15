@@ -1,4 +1,4 @@
-// The SDK end to end against a devnet copy of Rings. Spends about 0.08 devnet SOL from the test wallet.
+// e2e against a devnet copy of rings, spends ~0.08 devnet SOL from the test wallet
 //   RINGS_SECRET=<base58 secret key> HELIUS_KEY=<key> RINGS_API=<devnet copy> TEST_COIN=<mint> TEST_COIN2=<mint>
 //   [SITE_SECRET=<a wallet that has used the site there>] npx tsx test/devnet.ts
 import { randomBytes } from "node:crypto";
@@ -34,7 +34,7 @@ const rings = await connect(need("RINGS_SECRET"));
 console.log(`wallet ${rings.wallet}, account key ${rings.accountKey}`);
 
 const held = async (r: Rings, mint: string) => (await r.balance([mint])).find((h) => h.mint === mint)?.amount ?? 0n;
-// The indexer trails the chain by a few seconds.
+// indexer is a few secs behind the chain
 async function settled(r: Rings, mint: string, done: (now: bigint) => boolean) {
   let now = await held(r, mint);
   for (let i = 0; i < 40 && !done(now); i++) {

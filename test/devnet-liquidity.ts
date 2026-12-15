@@ -1,5 +1,5 @@
-// Liquidity through the SDK on a devnet copy of Rings, on each kind of pool the test coin trades in: open a position
-// paid privately, find it, claim its fees, close it and get the coins back.
+// liquidity on a devnet copy of rings, for each pool kind the test coin has: open a position, find it, claim fees,
+// close it and get the coins back
 //   RINGS_SECRET=<base58 secret key> HELIUS_KEY=<key> RINGS_API=<devnet copy> TEST_COIN=<mint> npx tsx test/devnet-liquidity.ts
 import { Rings, SOL, type Pool, type PoolKind } from "../src/index.js";
 
@@ -26,7 +26,7 @@ async function settled(mint: string, done: (n: bigint) => boolean) {
   return now;
 }
 
-// Enough SOL for the positions' rent (it comes back at close) and enough of the coin.
+// SOL for the rent (comes back on close) and enough of the coin
 if ((await held(SOL)) < 300_000_000n) {
   const have = await held(SOL);
   await rings.add(SOL, 350_000_000n - have);
@@ -40,7 +40,7 @@ if ((await held(COIN)) < 3_000_000_000n) {
 
 const pools = await rings.liquidity.pools(COIN);
 check(pools.length > 0, "pools: the test coin's pools", pools.map((p) => `${p.kind} ${p.address.slice(0, 6)}`).join(", "));
-// The fullest pool of each kind.
+// deepest pool of each kind
 const pick = (kind: PoolKind) => pools.filter((p) => p.kind === kind && p.quoteReserve > 0).sort((a, b) => b.quoteReserve - a.quoteReserve)[0];
 
 async function round(pool: Pool) {

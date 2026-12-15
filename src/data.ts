@@ -1,4 +1,4 @@
-// Public Rings data: no account, no keys.
+// public endpoints, no account needed
 
 const BASE = "https://rings.run";
 
@@ -16,27 +16,26 @@ export interface LaunchCoin {
   [field: string]: unknown;
 }
 
-/** Rings Launch's board: every coin launched there, with its pair and market data. */
+/** Every coin on the Rings Launch board, with its pair and market data. */
 export async function board(opts: { api?: string } = {}) {
   return get<{ tokens: LaunchCoin[]; pairs: unknown[]; usd: Record<string, number | null>; feeBps: number }>("/api/launch/tokens", opts.api);
 }
 
-/** One launched coin. */
 export async function coin(mint: string, opts: { api?: string } = {}) {
   return get<Record<string, unknown>>(`/api/launch/tokens/${mint}`, opts.api);
 }
 
-/** Open blocks on the OTC desk. The sellers are never named. */
+/** Open OTC blocks (sellers aren't included). */
 export async function blocks(opts: { api?: string } = {}) {
   return get<Record<string, unknown>>("/api/blocks", opts.api);
 }
 
-/** Open buy requests on the OTC desk. */
+/** Open OTC buy requests. */
 export async function requests(opts: { api?: string } = {}) {
   return get<Record<string, unknown>>("/api/requests", opts.api);
 }
 
-/** What Rings has earned, by product. */
+/** Rings revenue by product. */
 export async function revenue(opts: { api?: string } = {}) {
   return get<Record<string, unknown>>("/api/revenue", opts.api);
 }
