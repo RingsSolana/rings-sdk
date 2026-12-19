@@ -25,6 +25,7 @@
     "test": "node --import tsx --test test/*.test.ts"
   },
   "dependencies": {
+    "@ellipsis-labs/rise": "0.16.2",
     "@heliuslabs/spr": "0.10.0-alpha",
     "@noble/curves": "^1.9.7",
     "@noble/hashes": "^1.8.0",
