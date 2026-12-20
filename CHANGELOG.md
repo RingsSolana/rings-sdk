@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.7.0
+
+- Perps moved to Phoenix (Solana), same perps account as on dex.rings.run. Cross and isolated margin, market and limit
+  orders, TP/SL. The API changed with it:
+  - new `quote`, `setExits` and `fills()`
+  - `order` takes `takeProfit`, `stopLoss`, `margin`, `leverage` and `tif`, and returns what `filled` plus the resting
+    `order`. `kind` and `trigger` are gone
+  - `cancel` returns the tx and how much of the order had `filled` before it
+  - `account()` now has `value`, `free` and `withdrawable`
+  - `withdraw` returns what reaches the private balance
+  - removed `info`, `wait`, `quoteWithdraw` and the testnet
+- The Hyperliquid pool 0.6.0 traded through is closed.
+- Private payments keep working once mainnet starts checking prover signatures (0.6.0 and older can't pay after that).
+- The same key can be used on mainnet and devnet in one process.
+- More reliable balance reads.
+- Needs Node 22.12+ (because of `@heliuslabs/spr`).
+- `@heliuslabs/spr` 0.10.0-alpha, and `@ellipsis-labs/rise` 0.16.2 (Phoenix's SDK).
+
 ## 0.6.0
 
 - `perps`: perpetuals through the Rings pool on HyperEVM (`info`, `price`, `account`, `order`, `close`, `cancel`,
