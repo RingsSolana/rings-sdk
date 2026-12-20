@@ -1,526 +1,825 @@
+import type { Address } from "@solana/kit";
 import { secp256k1 } from "@noble/curves/secp256k1";
 import { hkdf } from "@noble/hashes/hkdf";
 import { sha256 } from "@noble/hashes/sha2";
-import { keccak_256 as keccak } from "@noble/hashes/sha3";
-import { bytesToHex, concatBytes, hexToBytes, randomBytes } from "@noble/hashes/utils";
+import { bytesToHex, randomBytes } from "@noble/hashes/utils";
 import type { Api } from "./api.js";
-import { type BridgeQuote, payOut, quoteOf, type OutMade } from "./bridge.js";
-import type { Network } from "./chain.js";
-import { utf8 } from "./codec.js";
+import { SOL, addressOf, type Sent } from "./chain.js";
+import { fromB64, utf8 } from "./codec.js";
 import type { Payer } from "./dex.js";
+import { explain } from "./phoenix/errors.js";
+import {
+  accountOf,
+  combineMarkets,
+  feesOf,
+  getter,
+  readBook,
+  readFills,
+  readMarketList,
+  readStats,
+  readTrader,
+  tradedBy,
+  type Account,
+  type Book,
+  type Get,
+  type Held,
+  type Market,
+  type Resting,
+} from "./phoenix/markets.js";
+import { crosses, floorTo, planOrder, type Plan } from "./phoenix/plan.js";
+import { jsonRpc, steady, type Rpc } from "./phoenix/send.js";
+import type { Trader } from "./phoenix/trade.js";
 
-// Never change a byte: the DEX opens the same perps key from the wallet's signature of this text.
+// DO NOT CHANGE this text. The DEX derives the same perps key from the wallet's signature of it (it still says
+// Hyperliquid because that's where Rings perps started).
 export const PERPS_KEY_MESSAGE =
   "Rings perps key v1\n\nSign to open your own Hyperliquid trading key in this browser. It costs nothing and sends nothing.\n\nOnly sign this on Rings.";
 
-// Each network's pool account follows from the perps key and this salt.
-const SALT: Record<number, string> = { 999: "rings/perps-pool/mainnet/v1", 998: "rings/perps-pool/testnet/v1" };
-// The mainnet pool and USDC's signing domain on HyperEVM: nothing is signed for any other.
-const MAINNET_POOL = "0x1443C50277414F3edB2eC4C4632750beB36F4eCa";
-const MAINNET_USDC_DOMAIN = "0x70a72998ad787d1a9152a8f88ccfe0766b1cb293b6b4011b34523035da10b0a3";
-const HYPEREVM_USDC = "0xb88339CB7199b77E23DB6E890353E22632Ba630f";
-// The contract's cap on a cancel fee.
-const MAX_CANCEL_FEE = 1_000_000n;
-// Rings refuses deadlines past 30 days; an hour less covers clock drift.
-const LONGEST = 30 * 86_400 - 3600;
-const LIVE = ["waiting", "committed", "queued"];
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const now = () => Math.floor(Date.now() / 1000);
-const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
-const micro = (v: number) => BigInt(Math.round(v * 1e6));
-const usdc = (v: bigint) => (Number(v) / 1e6).toFixed(2);
-
-export interface PerpsMarket {
-  id: number;
-  coin: string;
-  /** Sizes go in steps of 10^-szDecimals coins. */
-  szDecimals: number;
-  maxLeverage: number;
-  /** Only orders that shrink a position, for now. */
-  closeOnly: boolean;
+/** Perps key from the wallet's signature of PERPS_KEY_MESSAGE. */
+export function perpsKey(signature: Uint8Array): Uint8Array {
+  for (let i = 0; ; i++) {
+    const k = hkdf(sha256, signature, utf8("rings/perps-key/v1"), utf8(`hyperliquid/${i}`), 32);
+    if (secp256k1.utils.isValidPrivateKey(k)) return k;
+  }
 }
 
-export interface PerpsInfo {
-  /** HyperEVM: 999, or 998 for testnet. */
-  chainId: number;
-  pool: string;
-  paused: boolean;
-  /** Rings' fee on each fill, in millionths of its value. */
-  feePpm: number;
-  /** USDC, 6 decimals. */
-  minDeposit: bigint;
-  maxCollateral: bigint;
-  minOrder: bigint;
-  cancelFee: bigint;
-  markets: PerpsMarket[];
+/** seed of the solana key that owns the Phoenix account */
+export const phoenixSeed = (perps: Uint8Array): Uint8Array => hkdf(sha256, perps, utf8("rings/perps-phoenix/v1"), utf8("authority/0"), 32);
+
+export interface Venue {
+  rpc: string;
+  api: string;
+  usdc: string;
+  /** Rings' builder on Phoenix, orders routed through it pay the Rings fee */
+  builder: string;
+}
+export const phoenix = (rpc: string): Venue => ({
+  rpc,
+  api: "https://perp-api.phoenix.trade",
+  usdc: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+  builder: "A38XmbEVAyhECNxMJTJ5Mmfb1M3c86yKUGNBHL5qToEP",
+});
+
+export type PerpsCoin = "USDC" | "SOL";
+export type PerpsMargin = "cross" | "isolated";
+
+export interface PerpsMarket {
+  coin: string;
+  name: string | null;
+  /** crypto, equities, commodities or currencies */
+  kind: string;
+  /** mark price */
+  price: number;
+  /** size step is 10^-szDecimals */
+  szDecimals: number;
+  maxLeverage: number;
+  isolatedOnly: boolean;
+  /** fraction of notional incl. Rings' fee (taker: fills right away, maker: waited on the book) */
+  takerFee: number;
+  makerFee: number;
+  /** hourly, fraction of position value. positive = longs pay shorts */
+  funding: number;
+  /** USD */
+  volume24h: number;
+  openInterest: number;
 }
 
 export interface PerpsOrderInput {
   coin: string;
-  /** buy opens or adds to a long, or shrinks a short. */
   side: "buy" | "sell";
-  /** In coins. */
+  /** in coins, rounded down to the market's step */
   size: number;
-  /** "limit" waits at Rings for its price. An order with a trigger always waits. */
-  kind?: "market" | "limit";
-  /** A limit order's price, or the worst a market order may fill at (by default the mid moved by `slippage`). */
+  /** limit price, leave it out for a market order */
   price?: number;
-  /** 0.05 by default. */
+  /** limit orders: gtc (default) rests until filled or cancelled, post only rests, ioc takes what's there and drops the rest */
+  tif?: "gtc" | "post" | "ioc";
+  /** market orders, max distance from the price as a fraction. 0.05 default, 0.2 max */
   slippage?: number;
-  /** Sends the order once the price reaches this. A trigger order without a price fills up to 10% past it. */
-  trigger?: number;
-  /** Whether the trigger fires at or above its price; by default, on the side it is now. */
-  triggerAbove?: boolean;
+  /** defaults to the open position's mode, else cross (whole account backs it). isolated only risks its own margin */
+  margin?: PerpsMargin;
+  /**
+   * isolated: how much margin goes in, 5x by default.
+   * cross: the order gets refused if all cross positions together would go past it. defaults to the market's max
+   */
+  leverage?: number;
+  /** new positions only, closes the whole thing when hit */
+  takeProfit?: number;
+  stopLoss?: number;
   reduceOnly?: boolean;
-  /** Seconds a waiting order lasts: 30 days at most, the default. A market order lasts a minute. */
-  life?: number;
+}
+
+export interface PerpsQuote {
+  /** limit or mark price */
+  price: number;
+  size: number;
+  /** market order's avg price on the book right now, null if the book can't fill all of it */
+  fillPrice: number | null;
+  leverage: number;
+  /** where a new position would get liquidated. null if no price would, or if there's already a position in that market */
+  liquidationPrice: number | null;
+  /** max size the account can take */
+  maxSize: number;
+  /** USDC, 6 decimals. value, fee (Phoenix + Rings) and margin */
+  value: bigint;
+  fee: bigint;
+  margin: bigint;
+  /** why it can't go in, null if it can */
+  problem: string | null;
 }
 
 export interface PerpsOrder {
-  /** The account and the order's nonce. */
   id: string;
   coin: string;
   side: "buy" | "sell";
-  kind: "market" | "limit";
-  /** waiting, committed (in a batch on HyperEVM), then filled; or rejected, expired, cancelled. */
-  state: string;
-  reason: string | null;
+  /** what's still resting, in coins */
   size: number;
   price: number;
-  trigger: number | null;
   reduceOnly: boolean;
-  /** fee and pnl in USDC, 6 decimals. */
-  fill: { size: number; price: number; fee: bigint; pnl: bigint; tx: string } | null;
-  createdAt: number;
-  updatedAt: number;
+  margin: PerpsMargin;
 }
 
-export interface PerpsAction {
-  id: string;
-  kind: "deposit" | "withdraw" | "cancel";
-  /** queued, then done or failed. */
-  state: string;
-  error: string | null;
-  amount: bigint | null;
-  tx: string | null;
-  /** A mainnet withdrawal's way back to the private balance: follow it with `bridge.inStatus`. */
-  bridge: string | null;
-  createdAt: number;
-  updatedAt: number;
+export interface PerpsTrade {
+  signature: string;
+  /** what filled right away, at the avg price */
+  filled: { size: number; price: number } | null;
+  /** the part resting on the book */
+  order: PerpsOrder | null;
+  /** set when the order went in but its tp/sl didn't */
+  exitsError: string | null;
 }
 
 export interface PerpsPosition {
   coin: string;
-  /** In coins, below 0 when short. */
+  /** in coins, negative when short */
   size: number;
   entryPrice: number;
   markPrice: number;
-  /** USDC, 6 decimals. */
+  liquidationPrice: number | null;
+  margin: PerpsMargin;
+  leverage: number;
+  /** the closest to the price if there are more */
+  takeProfit: number | null;
+  stopLoss: number | null;
+  /** USDC, 6 decimals. value, collateral, unrealized pnl and funding received (negative = paid) */
+  value: bigint;
+  collateral: bigint;
   pnl: bigint;
   funding: bigint;
 }
 
 export interface PerpsAccount {
-  /** The account's address on HyperEVM. */
+  /** the perps key, owns the Phoenix account */
   address: string;
-  /** USDC, 6 decimals: what's in the pool, its value with open pnl, the margin positions take to open and to stay open, and their size. */
-  collateral: bigint;
-  equity: bigint;
-  margin: bigint;
-  maintenance: bigint;
-  notional: bigint;
-  /** USDC on the address and not in the pool yet. */
-  onAddress: bigint;
+  /** false until the first funding */
+  open: boolean;
+  /** USDC, 6 decimals. value incl. open pnl, free margin for new orders, withdrawable */
+  value: bigint;
+  free: bigint;
+  withdrawable: bigint;
   positions: PerpsPosition[];
   orders: PerpsOrder[];
-  actions: PerpsAction[];
+  /** sitting on the key, not in the account yet: USDC, and SOL for rent + fees */
+  onKey: { usdc: bigint; sol: bigint };
 }
 
-interface Pool {
-  on: true;
-  chainId: number;
-  pool: string;
-  usdcDomain: string;
-  flags: { paused: boolean; shutdown: boolean };
-  params: { feePpm: number; minDeposit: string; maxAccountCollateral: string };
-  minOrderUsd: string;
-  cancelFee: string;
-  markets: PerpsMarket[];
+export interface PerpsFill {
+  coin: string;
+  side: "buy" | "sell";
+  size: number;
+  price: number;
+  /** USDC, 6 decimals */
+  fee: bigint;
+  pnl: bigint;
+  time: number;
+  signature: string;
 }
 
-interface RawOrder {
-  id: string;
-  kind: "market" | "limit";
-  state: string;
-  reason: string | null;
-  order: Record<string, string | number | boolean>;
-  fill: { lots: string; px: string; fee: string; realized: string; tx: string } | null;
-  createdAt: number;
-  updatedAt: number;
-}
-
-interface RawAccount {
-  collateral: string;
-  equity: string;
-  im: string;
-  mm: string;
-  ntl: string;
-  onAddress: string;
-  positions: { market: number; lots: string; basis: string; markPx: string; upnl: string; fundingOwed: string }[];
-  orders: RawOrder[] | null;
-  actions: (Omit<PerpsAction, "amount" | "bridge"> & { amount: string | null; ref: string | null })[] | null;
-}
-
-// ---- keys and signatures
-
-function derive(ikm: Uint8Array, salt: string, info: string): Uint8Array {
-  for (let i = 0; ; i++) {
-    const k = hkdf(sha256, ikm, utf8(salt), utf8(info + i), 32);
-    if (secp256k1.utils.isValidPrivateKey(k)) return k;
+export class PerpsError extends Error {
+  constructor(
+    message: string,
+    /** may have gone through (or did), read the account before retrying */
+    readonly unsure = false,
+    readonly signature: string | null = null,
+  ) {
+    super(message);
+    this.name = "PerpsError";
   }
 }
 
-/** The perps key, from the wallet's signature of PERPS_KEY_MESSAGE. */
-export const perpsKey = (signature: Uint8Array) => derive(signature, "rings/perps-key/v1", "hyperliquid/");
+interface Key {
+  sol: bigint;
+  usdc: bigint;
+  usdcAccount: boolean;
+  open: boolean;
+  exits: boolean;
+}
+interface Look {
+  key: Key;
+  account: Account | null;
+  markets: Map<string, Market>;
+}
+type Lib = typeof import("./phoenix/trade.js");
 
-/** The pool account's key on one network. */
-export function poolKey(perps: Uint8Array, chainId: number): Uint8Array {
-  const salt = SALT[chainId];
-  if (!salt) throw new Error(`No perps pool on chain ${chainId}.`);
-  return derive(perps, salt, "account/0/");
+// below this the key opens nothing more: solana refuses a tx that leaves its payer under the rent exempt minimum
+const NETWORK_FEES = 1_000_000n;
+// below this it can't close, cancel or withdraw either. orders stop earlier so there's always some left for those
+const WAY_OUT = 500_000n;
+// SOL asked for on top of rent: that minimum + network fees
+const FEE_ROOM = 1_100_000n;
+const SIGNATURE_FEE = 5000n;
+// rent exempt minimum for a plain address (no data)
+const RENT_FREE = 890_880n;
+// phoenix keeps 0.50 USDC per withdrawal, on top of the amount
+const WITHDRAW_FEE = 500_000n;
+const WITHDRAW_MIN = 1_000_000n;
+// max rings may keep for the network cost of one payment
+const MOST_COST: Record<PerpsCoin, bigint> = { USDC: 500_000n, SOL: 2_000_000n };
+
+const SLIPPAGE = 0.05;
+const MOST_SLIPPAGE = 0.2;
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const micro = (usd: number) => BigInt(Math.round(usd * 1e6));
+const usdcText = (v: bigint) => `${(Number(v) / 1e6).toFixed(2)} USDC`;
+const solText = (v: bigint) => `${Number(v) / 1e9} SOL`;
+const lowSol = (key: Key, need: bigint) => `The perps key holds ${solText(key.sol)} and needs ${solText(need)} for rent and network fees: fund("SOL", ...) adds some.`;
+const marginOf = (sub: number): PerpsMargin => (sub > 0 ? "isolated" : "cross");
+const idOf = (o: Resting) => `${o.coin}-${o.seq}`;
+const orderOf = (o: Resting): PerpsOrder => ({ id: idOf(o), coin: o.coin, side: o.isBuy ? "buy" : "sell", size: o.size, price: o.price, reduceOnly: o.reduceOnly, margin: marginOf(o.sub) });
+
+function oneOf(name: string, value: string, ...all: string[]) {
+  if (!all.includes(value)) throw new PerpsError(`\`${name}\` is ${all.map((x) => `"${x}"`).join(" or ")}, not ${JSON.stringify(value)}.`);
+}
+function slippageOf(v = SLIPPAGE): number {
+  if (!(v >= 0 && v <= MOST_SLIPPAGE)) throw new PerpsError(`\`slippage\` is a share of the price, ${MOST_SLIPPAGE} at most: 0.05 is 5%.`);
+  return v;
 }
 
-export function addressOf(key: Uint8Array): string {
-  const a = bytesToHex(keccak(secp256k1.getPublicKey(key, false).slice(1)).slice(-20));
-  const h = bytesToHex(keccak(utf8(a)));
-  return "0x" + [...a].map((c, i) => (parseInt(h[i]!, 16) >= 8 ? c.toUpperCase() : c)).join("");
+// same answer for `ms`, shared with everyone asking in the meantime
+function kept<T>(ms: number, read: () => Promise<T>) {
+  let at = 0;
+  let last: Promise<T> | null = null;
+  return (fresh = false): Promise<T> => {
+    if (last && !fresh && Date.now() - at < ms) return last;
+    const mine = read();
+    at = Date.now();
+    last = mine;
+    mine.catch(() => {
+      if (last === mine) last = null;
+    });
+    return mine;
+  };
 }
 
-// 65 bytes, r || s || v with v 27 or 28 and a low s: what the pool's ECDSA.recover takes.
-export function sign(key: Uint8Array, digest: Uint8Array): string {
-  const s = secp256k1.sign(digest, key, { lowS: true });
-  return `0x${s.r.toString(16).padStart(64, "0")}${s.s.toString(16).padStart(64, "0")}${(27 + s.recovery).toString(16)}`;
+function inTurn() {
+  let last: Promise<unknown> = Promise.resolve();
+  return <T>(run: () => Promise<T>): Promise<T> => {
+    const next = last.then(run);
+    last = next.catch(() => undefined);
+    return next;
+  };
 }
 
-// abi.encode of static values: bytes32 as is, addresses and numbers padded to 32 bytes.
-const abi = (...xs: (Uint8Array | string | bigint | number | boolean)[]) =>
-  concatBytes(...xs.map((x) => (x instanceof Uint8Array ? x : hexToBytes((typeof x === "string" ? x.slice(2) : BigInt(x).toString(16)).padStart(64, "0")))));
-const typeHash = (s: string) => keccak(utf8(s));
-const eip712 = (domain: Uint8Array, struct: Uint8Array) => keccak(concatBytes(new Uint8Array([0x19, 0x01]), domain, keccak(struct)));
+// SOL to send along with the USDC: a new account's rent, its first exits account's rent, or a fee top up
+function solToSend(key: Key): bigint {
+  const least = !key.open ? 25_000_000n : !key.exits ? 15_000_000n : 5_000_000n;
+  if (key.sol >= least) return 0n;
+  const send = key.open && key.exits ? 15_000_000n - key.sol : least - key.sol + 5_000_000n;
+  return send < 10_000_000n ? 10_000_000n : send;
+}
 
-const DOMAIN = typeHash("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
-const ORDER = typeHash("Order(address account,uint32 market,bool isBuy,bool reduceOnly,uint64 lots,uint64 limitPx,uint64 triggerPx,bool triggerAbove,uint64 nonce,uint64 deadline)");
-const CANCEL = typeHash("Cancel(address account,uint256 word,uint256 mask,uint64 fee,uint64 deadline)");
-const WITHDRAW = typeHash("Withdraw(address account,uint64 amount,address to,uint64 nonce,uint64 deadline)");
-const VIEW = typeHash("View(address account,uint64 expiry)");
-const RECEIVE = typeHash("ReceiveWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)");
+function freeUsdc(a: Account | null): bigint {
+  const free = BigInt(Math.floor(Math.max(0, a?.withdrawable ?? 0) * 1e6 + 1e-6)) - WITHDRAW_FEE;
+  return free > 0n ? free : 0n;
+}
 
-type Domain = { chainId: number; pool: string };
-export type SignedOrder = { account: string; market: number; isBuy: boolean; reduceOnly: boolean; lots: bigint; limitPx: bigint; triggerPx: bigint; triggerAbove: boolean; nonce: bigint; deadline: bigint };
-export type Cancel = { account: string; word: bigint; mask: bigint; fee: bigint; deadline: bigint };
-export type Withdraw = { account: string; amount: bigint; to: string; nonce: bigint; deadline: bigint };
-export type Deposit = { account: string; salt: string; from: string; amount: bigint; validAfter: bigint; validBefore: bigint };
-
-const typed = (p: Domain, ...struct: Parameters<typeof abi>) => eip712(keccak(abi(DOMAIN, typeHash("Rings Pool"), typeHash("1"), p.chainId, p.pool)), abi(...struct));
-
-/** What the pool account signs, as the pool contract and Rings check it. */
-export const digests = {
-  order: (p: Domain, o: SignedOrder) => typed(p, ORDER, o.account, o.market, o.isBuy, o.reduceOnly, o.lots, o.limitPx, o.triggerPx, o.triggerAbove, o.nonce, o.deadline),
-  cancel: (p: Domain, c: Cancel) => typed(p, CANCEL, c.account, c.word, c.mask, c.fee, c.deadline),
-  withdraw: (p: Domain, w: Withdraw) => typed(p, WITHDRAW, w.account, w.amount, w.to, w.nonce, w.deadline),
-  // Off chain only: lets Rings show the account its own orders.
-  view: (p: Domain, account: string, expiry: bigint) => typed(p, VIEW, account, expiry),
-  // A gasless USDC transfer from the address into the pool, under USDC's own domain; the nonce ties it to the account.
-  deposit: (p: Domain & { usdcDomain: string }, d: Deposit) =>
-    eip712(hexToBytes(p.usdcDomain.slice(2)), abi(RECEIVE, d.from, p.pool, d.amount, d.validAfter, d.validBefore, keccak(abi(typeHash("rings.pool.deposit"), d.account, d.salt)))),
-};
+// the position an action is about: the only one there, or the one in the margin mode given
+function held(l: Look, coin: string, margin?: PerpsMargin): Held {
+  const there = (l.account?.positions ?? []).filter((p) => p.coin === coin && (!margin || marginOf(p.sub) === margin));
+  if (!there.length) throw new PerpsError(`There's no open ${margin ? `${margin} ` : ""}${coin} position.`);
+  if (there.length > 1) throw new PerpsError(`There's a cross and an isolated ${coin} position: name one with \`margin\`.`);
+  return there[0]!;
+}
 
 /**
- * Perpetuals through the Rings pool on HyperEVM, which trades on Hyperliquid from one shared account. The pool account
- * is the one the wallet has on the DEX.
+ * Perps on Phoenix (Solana), using the account the wallet has on dex.rings.run. That account is owned by a seperate
+ * key. Trades are public, but money goes in and out through Rings so no tx has both the wallet and that key.
  */
 export class Perps {
-  private cached?: { at: number; pool: Pool };
-  private own?: { chainId: number; key: Uint8Array; address: string };
-  private viewing?: { pool: string; header: string; until: number };
+  readonly address: string;
+  private readonly seed: Uint8Array;
+  private readonly get: Get;
+  private readonly rpc: Rpc;
+  private readonly signing = inTurn();
+  private readonly moving = inTurn();
+  private readonly list = kept(60_000, () => readMarketList(this.get));
+  private readonly stats = kept(8_000, () => readStats(this.get));
+  // fall back to the registered fee if the chain doesn't answer
+  private readonly bps = kept(3_600_000, async () => (await this.lib()).builderFee(this.rpc, this.on().builder).catch(() => 2));
+  // rebuilt every 10 min, it only reads the market params once
+  private readonly client = kept(600_000, async () => {
+    const { rpc, api, builder } = this.on();
+    return (await this.lib()).makeClient(rpc, api, builder, await this.bps());
+  });
 
   constructor(
     private readonly api: Api,
-    private readonly network: Network,
     private readonly payer: Payer,
-    private readonly perps: Uint8Array,
-  ) {}
-
-  /** The pool's limits and markets, or null while Rings has perps switched off. */
-  async info(): Promise<PerpsInfo | null> {
-    const p = await this.load(true);
-    if (!p) return null;
-    return {
-      chainId: p.chainId,
-      pool: p.pool,
-      paused: p.flags.paused || p.flags.shutdown,
-      feePpm: p.params.feePpm,
-      minDeposit: BigInt(p.params.minDeposit),
-      maxCollateral: BigInt(p.params.maxAccountCollateral),
-      minOrder: BigInt(p.minOrderUsd),
-      cancelFee: BigInt(p.cancelFee),
-      markets: p.markets.map((m) => ({ id: m.id, coin: m.coin, szDecimals: m.szDecimals, maxLeverage: m.maxLeverage, closeOnly: m.closeOnly })),
-    };
+    perps: Uint8Array,
+    private readonly venue: Venue | null,
+  ) {
+    this.seed = phoenixSeed(perps);
+    this.address = addressOf(this.seed);
+    this.get = getter(venue?.api ?? "");
+    this.rpc = jsonRpc(venue?.rpc ?? "");
   }
 
-  /** The pool account's address on HyperEVM. */
-  async address(): Promise<string> {
-    return this.key(await this.on()).address;
+  /** Phoenix markets, by 24h volume. */
+  async markets(): Promise<PerpsMarket[]> {
+    const [all, bps] = await Promise.all([this.read(), this.bps()]);
+    return [...all.values()].filter((m) => m.open).map(({ open, tick, tiers, maintenance, ...m }) => ({ ...m, takerFee: m.takerFee + bps / 10_000, makerFee: m.makerFee + bps / 10_000 }));
   }
 
-  /** Hyperliquid's mid price for a market. */
+  /** Mark price. */
   async price(coin: string): Promise<number> {
-    const p = await this.on();
-    const res = await fetch(`https://api.hyperliquid${p.chainId === 999 ? "" : "-testnet"}.xyz/info`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ type: "allMids" }),
-    });
-    const px = res.ok ? Number(((await res.json()) as Record<string, string>)[coin]) : 0;
-    if (!(px > 0)) throw new Error(`No price for ${coin} on Hyperliquid right now.`);
-    return px;
+    const { price } = this.market(await this.read(true), coin);
+    if (!(price > 0)) throw new PerpsError(`Phoenix has no price for ${coin} right now.`);
+    return price;
   }
 
   async account(): Promise<PerpsAccount> {
-    const p = await this.on();
-    const { key, address } = this.key(p);
-    const a = await this.api.get<RawAccount>(`/api/dex/perps/pool/account?a=${address}`, { "x-pool-view": this.view(p, key, address) });
-    if (!a.orders || !a.actions) throw new Error("Rings didn't take the account's view signature.");
-    const market = (id: number) => p.markets.find((m) => m.id === id);
+    const { key, account: a, markets } = await this.look(true);
+    const exit = (p: Held, kind: "tp" | "sl") => {
+      const at = (a?.exits ?? []).filter((x) => x.coin === p.coin && x.sub === p.sub && x.kind === kind).map((x) => x.price);
+      return at.length ? (p.size > 0 === (kind === "tp") ? Math.min(...at) : Math.max(...at)) : null;
+    };
     return {
-      address,
-      collateral: BigInt(a.collateral),
-      equity: BigInt(a.equity),
-      margin: BigInt(a.im),
-      maintenance: BigInt(a.mm),
-      notional: BigInt(a.ntl),
-      onAddress: BigInt(a.onAddress),
-      positions: a.positions.flatMap((x) => {
-        const m = market(x.market);
-        const size = m ? Number(x.lots) / 10 ** m.szDecimals : 0;
-        if (!m || !size) return [];
-        return [{ coin: m.coin, size, entryPrice: Number(x.basis) / 1e6 / size, markPrice: Number(x.markPx) / 1e6, pnl: BigInt(x.upnl), funding: BigInt(x.fundingOwed) }];
-      }),
-      orders: a.orders.map((x) => {
-        const o = x.order;
-        const m = market(Number(o.market));
-        const step = 10 ** (m?.szDecimals ?? 0);
-        return {
-          id: x.id,
-          coin: m?.coin ?? String(o.market),
-          side: o.isBuy === true ? "buy" : "sell",
-          kind: x.kind,
-          state: x.state,
-          reason: x.reason,
-          size: Number(o.lots) / step,
-          price: Number(o.limitPx) / 1e6,
-          trigger: Number(o.triggerPx) > 0 ? Number(o.triggerPx) / 1e6 : null,
-          reduceOnly: o.reduceOnly === true,
-          fill: x.fill && { size: Math.abs(Number(x.fill.lots)) / step, price: Number(x.fill.px) / 1e6, fee: BigInt(x.fill.fee), pnl: BigInt(x.fill.realized), tx: x.fill.tx },
-          createdAt: x.createdAt,
-          updatedAt: x.updatedAt,
-        };
-      }),
-      actions: a.actions.map(({ ref, amount, ...x }) => ({ ...x, amount: amount === null ? null : BigInt(amount), bridge: ref })),
+      address: this.address,
+      open: key.open,
+      value: micro(a?.value ?? 0),
+      free: micro(a?.free ?? 0),
+      withdrawable: freeUsdc(a),
+      positions: (a?.positions ?? []).map((p) => ({
+        coin: p.coin,
+        size: p.size,
+        entryPrice: p.entry,
+        markPrice: this.market(markets, p.coin).price,
+        liquidationPrice: p.liquidation,
+        margin: marginOf(p.sub),
+        leverage: p.leverage,
+        takeProfit: exit(p, "tp"),
+        stopLoss: exit(p, "sl"),
+        value: micro(p.value),
+        collateral: micro(p.margin),
+        pnl: micro(p.pnl),
+        funding: micro(p.funding),
+      })),
+      orders: (a?.orders ?? []).map(orderOf),
+      onKey: { usdc: key.usdc, sol: key.sol },
     };
   }
 
-  /** Signs and sends an order. A market order comes back filled or refused, or still under way after 3 minutes; the others come back waiting. */
-  async order(o: PerpsOrderInput): Promise<PerpsOrder> {
-    const p = await this.on();
-    const m = p.markets.find((x) => x.coin === o.coin);
-    if (!m) throw new Error(`The pool has no ${o.coin} market.`);
-    const buy = o.side === "buy";
-    const waits = o.kind === "limit" || o.trigger !== undefined;
-    let price = o.price;
-    if (price === undefined) {
-      if (o.kind === "limit") throw new Error("A limit order needs a price.");
-      const slip = o.trigger !== undefined ? 0.1 : (o.slippage ?? 0.05);
-      price = (o.trigger ?? (await this.price(o.coin))) * (buy ? 1 + slip : 1 - slip);
-    }
-    const { key, address } = this.key(p);
-    const order: SignedOrder = {
-      account: address,
-      market: m.id,
-      isBuy: buy,
-      reduceOnly: o.reduceOnly ?? false,
-      lots: BigInt(Math.round(o.size * 10 ** m.szDecimals)),
-      limitPx: micro(price),
-      triggerPx: o.trigger === undefined ? 0n : micro(o.trigger),
-      triggerAbove: o.trigger === undefined ? false : (o.triggerAbove ?? o.trigger > (await this.price(o.coin))),
-      // milliseconds, and a random tail for two orders in the same one
-      nonce: BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000)),
-      deadline: BigInt(now() + Math.min(o.life ?? (waits ? LONGEST : 60), LONGEST)),
-    };
-    if (order.lots <= 0n) throw new Error(`The size is under the ${o.coin} market's smallest step.`);
-    const { id } = await this.api.post<{ id: string }>("/api/dex/perps/pool/orders", { kind: waits ? "limit" : "market", order, sig: sign(key, digests.order(p, order)) });
-    return (await this.wait(id, waits ? 0 : 180_000)) as PerpsOrder;
-  }
-
-  /** Closes a whole position at the market, then cancels what still waits to shrink it. */
-  async close(coin: string, opts: { slippage?: number } = {}): Promise<PerpsOrder> {
-    const pos = (await this.account()).positions.find((x) => x.coin === coin);
-    if (!pos) throw new Error(`No ${coin} position to close.`);
-    const buy = pos.size < 0;
-    const slip = opts.slippage ?? 0.05;
-    const done = await this.order({ coin, side: buy ? "buy" : "sell", size: Math.abs(pos.size), reduceOnly: true, price: pos.markPrice * (buy ? 1 + slip : 1 - slip) });
-    if (done.state !== "filled") return done;
-    // Rings drops them itself as a rule; one left over would meet the next position in this market
-    for (const o of (await this.account()).orders) {
-      if (o.coin !== coin || !o.reduceOnly || o.state !== "waiting") continue;
-      await this.cancel(o.id).catch((e: Error) => {
-        if (e.message !== "order ended" && e.message !== "NonceUsed") throw new Error(`Closed, but order ${o.id} on it couldn't be cancelled: ${e.message}`);
-      });
-    }
-    return done;
-  }
-
-  /** Cancels a waiting order. Rings sends the cancel on HyperEVM; its fee comes out of the account. Returns the cancel's id. */
-  async cancel(id: string): Promise<string> {
-    const p = await this.on();
-    const { key, address } = this.key(p);
-    const [owner, n] = id.split(":");
-    if (!owner || !same(owner, address) || !/^\d+$/.test(n ?? "")) throw new Error(`${id} isn't an order of this account.`);
-    const fee = BigInt(p.cancelFee);
-    if (fee < 0n || fee > MAX_CANCEL_FEE) throw new Error("The pool asks an unusual cancel fee. Nothing was signed.");
-    const nonce = BigInt(n!);
-    const c: Cancel = { account: address, word: nonce >> 8n, mask: 1n << (nonce & 255n), fee, deadline: BigInt(now() + 600) };
-    try {
-      return (await this.api.post<{ id: string }>("/api/dex/perps/pool/cancel", { c, sig: sign(key, digests.cancel(p, c)) })).id;
-    } catch (e) {
-      // the next try reads and signs the new fee
-      if ((e as Error).message === "cancel fee changed") this.cached = undefined;
-      throw e;
-    }
-  }
-
-  /** What funding the account with `amount` of the coin would land on its address. */
-  async quoteFund(coin: "SOL" | "USDC", amount: bigint): Promise<BridgeQuote> {
-    const to = await this.address();
-    return quoteOf(await this.api.post("/api/dex/bridge/out/quote", { coin, amount, toChain: 999, toToken: HYPEREVM_USDC, toAddress: to, slippageBps: 50, pool: true }));
-  }
-
-  /**
-   * Funds the account from the private balance (mainnet): a bridge-out of `amount` to the account's address, then a
-   * deposit it signs, which Rings sends once the USDC lands. Without a deposit, `error` says why and the USDC waits on
-   * the address for deposit(). Follow the bridge with `bridge.outStatus`.
-   */
-  async fund(coin: "SOL" | "USDC", amount: bigint): Promise<{ bridge: string; deposit: string | null; error?: string }> {
-    const p = await this.on();
-    const { address } = this.key(p);
-    const { room } = this.room(await this.account(), p);
-    const made = await this.api.post<OutMade & { quote: { toAmount: string; toAmountMin: string } }>("/api/dex/perps/pool/fund", {
-      coin,
-      amount,
-      account: address,
-      slippageBps: 50,
-      deliverTo: this.payer.address,
+  /** Latest fills, newest first. */
+  async fills(limit = 100): Promise<PerpsFill[]> {
+    this.on();
+    const [rows, bps] = await Promise.all([readFills(this.get, this.address, limit), this.bps()]);
+    return rows.map((f) => {
+      const delta = Number(f.baseLotsDelta);
+      return { coin: f.marketSymbol, side: delta > 0 ? "buy" : "sell", size: Math.abs(delta), price: Number(f.price), fee: micro(feesOf(f, bps)), pnl: micro(Number(f.realizedPnl)), time: Date.parse(f.timestamp), signature: f.signature };
     });
-    if (BigInt(made.quote.toAmount) > room) throw new Error(`The account can take ${usdc(room)} USDC more. Nothing was paid.`);
-    await payOut(this.api, this.network, this.payer, made, coin, amount);
-    try {
-      // what already waits on the address goes in with it, up to the account's cap
-      const r = this.room(await this.account(), p);
-      const want = r.there + BigInt(made.quote.toAmountMin);
-      return { bridge: made.id, deposit: await this.deposit(want < r.room ? want : r.room) };
-    } catch (e) {
-      return { bridge: made.id, deposit: null, error: (e as Error).message };
-    }
   }
 
-  /** Moves USDC from the account's address into the pool, all that fits by default. Returns the deposit's id. */
-  async deposit(amount?: bigint): Promise<string> {
-    const p = await this.on();
-    const { key, address } = this.key(p);
-    if (amount === undefined) {
-      const { room, there } = this.room(await this.account(), p);
-      amount = there < room ? there : room;
-    }
-    if (amount < BigInt(p.params.minDeposit)) throw new Error(`A deposit is at least ${usdc(BigInt(p.params.minDeposit))} USDC, this one ${usdc(amount)}.`);
-    const d: Deposit = { account: address, salt: "0x" + bytesToHex(randomBytes(32)), from: address, amount, validAfter: 0n, validBefore: BigInt(now() + 7200) };
-    return (await this.api.post<{ id: string }>("/api/dex/perps/pool/deposit", { d: { ...d, sig: sign(key, digests.deposit(p, d)) } })).id;
+  /** What an order would come to right now (size, fees, margin, liq price, or why it can't go in). Doesn't send anything. */
+  async quote(o: PerpsOrderInput): Promise<PerpsQuote> {
+    const { plan: p } = await this.plan(o);
+    return { price: p.price, size: p.size, fillPrice: p.fill, leverage: p.leverage, liquidationPrice: p.liquidation, maxSize: p.maxSize, value: micro(p.value), fee: micro(p.fee), margin: micro(p.margin), problem: p.problem };
   }
 
-  /** What withdrawing `amount` USDC would bring back to the private balance. */
-  async quoteWithdraw(amount: bigint): Promise<{ out: bigint; min: bigint; feesUsd: number; seconds: number }> {
-    const q = await this.api.post<{ out: string; min: string; feesUsd: number; seconds: number }>("/api/dex/perps/pool/withdraw", { quote: true, amount, account: await this.address() });
-    return { out: BigInt(q.out), min: BigInt(q.min), feesUsd: q.feesUsd, seconds: q.seconds };
+  /** Sign and send an order. A market order comes back filled, possibly less than its size if the book runs out within `slippage`. */
+  order(o: PerpsOrderInput): Promise<PerpsTrade> {
+    return this.sign("Nothing was traded.", async (t, lib) => {
+      const { plan: p, look, book } = await this.plan(o);
+      if (p.problem) throw new PerpsError(`${p.problem} Nothing was traded.`);
+      await this.collect(t, look.account!);
+      const { sub } = p;
+      const isBuy = o.side === "buy";
+      if (!p.position && sub !== null) await lib.clearExits(t, o.coin, sub).catch(() => null);
+      const limit = o.price !== undefined;
+      const tif = limit ? (o.tif ?? "gtc") : "ioc";
+      const r = await lib.placeOrder(t, {
+        coin: o.coin,
+        isBuy,
+        size: p.size,
+        type: limit ? "limit" : "market",
+        tif,
+        price: p.price,
+        slippage: slippageOf(o.slippage),
+        reduceOnly: o.reduceOnly ?? false,
+        takeProfit: o.takeProfit,
+        stopLoss: o.stopLoss,
+        isolated: p.isolated,
+        sub,
+        transfer: p.transfer,
+        positions: look.account!.positions.length,
+      });
+      const done = await this.outcome(r.signature, look, { coin: o.coin, isBuy, size: p.size, isolated: p.isolated, waits: tif !== "ioc", takes: crosses(book, isBuy, p.price) });
+      return { signature: r.signature, ...done, exitsError: r.exitsFailed ? explain(r.exitsFailed) : null };
+    });
+  }
+
+  /** Market close, the whole position or `size` coins of it. */
+  close(coin: string, o: { size?: number; slippage?: number; margin?: PerpsMargin } = {}): Promise<PerpsTrade> {
+    return this.sign("Nothing was traded.", async (t, lib) => {
+      const look = await this.look(true);
+      const p = held(look, coin, o.margin);
+      const { price, szDecimals } = this.market(look.markets, coin);
+      if (!(price > 0)) throw new PerpsError(`Phoenix has no price for ${coin} right now. Nothing was traded.`);
+      this.needSol(look.key, WAY_OUT);
+      const whole = Math.abs(p.size), long = p.size > 0, isolated = p.sub > 0, slippage = slippageOf(o.slippage);
+      const size = o.size === undefined ? whole : Math.min(whole, floorTo(o.size, szDecimals));
+      if (!(size > 0)) throw new PerpsError(`The smallest ${coin} order is ${10 ** -szDecimals}. Nothing was traded.`);
+      const { signature } =
+        isolated && size === whole
+          ? await lib.closeIsolated(t, coin, p.sub, size, long, price, slippage)
+          : await lib.placeOrder(t, { coin, isBuy: !long, size, type: "market", tif: "ioc", price, slippage, reduceOnly: true, isolated, sub: p.sub, transfer: 0, positions: look.account!.positions.length });
+      return { signature, ...(await this.outcome(signature, look, { coin, isBuy: !long, size, isolated, waits: false, takes: true })), exitsError: null };
+    });
+  }
+
+  /** Cancel a resting order by its id from account(). `filled` is how much of it traded before the cancel got there. */
+  cancel(id: string): Promise<{ signature: string; filled: number }> {
+    return this.sign("Nothing was changed.", async (t, lib) => {
+      const { account, key, markets } = await this.look(true);
+      const o = account?.orders.find((x) => idOf(x) === id);
+      if (!o) throw new PerpsError(`${id} isn't one of the account's waiting orders.`);
+      const { szDecimals } = this.market(markets, o.coin);
+      this.needSol(key, WAY_OUT);
+      const was = account!.positions.find((p) => p.coin === o.coin && p.sub === o.sub)?.size ?? 0;
+      const signature = await lib.cancelOrder(t, o);
+      // phoenix quietly "cancels" an order that just filled, so check the position
+      const now = await lib.heldOnChain(t, o.coin, o.sub).catch(() => {
+        throw new PerpsError("The cancel went in, but Solana doesn't say whether some of the order had filled: read the account.", true, signature);
+      });
+      await this.until((a) => !a?.orders.some((x) => idOf(x) === id));
+      const traded = Math.max(0, Math.min(o.size, (now - was) * (o.isBuy ? 1 : -1)));
+      return { signature, filled: Math.round(traded * 10 ** szDecimals) / 10 ** szDecimals };
+    });
+  }
+
+  /** Replace a position's tp/sl. null removes one, leaving it out keeps it. */
+  setExits(coin: string, o: { takeProfit?: number | null; stopLoss?: number | null; margin?: PerpsMargin }): Promise<void> {
+    return this.sign("Nothing was changed.", async (t, lib) => {
+      const look = await this.look(true);
+      const p = held(look, coin, o.margin);
+      const { price } = this.market(look.markets, coin);
+      const long = p.size > 0, count = look.account!.positions.length;
+      const tp = o.takeProfit ?? undefined, sl = o.stopLoss ?? undefined;
+      for (const [x, name, above] of [[tp, "take-profit", long], [sl, "stop-loss", !long]] as const)
+        if (x !== undefined && (!(x > 0) || (above ? x <= price : x >= price))) throw new PerpsError(`The ${name} of a ${long ? "long" : "short"} goes ${above ? "above" : "below"} the price now (${price}). Nothing was changed.`);
+      const old = (await lib.readExits(t, coin, p.sub, long)).filter((x) => (x.kind === "tp" ? o.takeProfit : o.stopLoss) !== undefined);
+      const sets = tp !== undefined || sl !== undefined;
+      if (sets) {
+        const rent = await lib.rentFor(async () => t, p.sub > 0, p.sub, true, look.account!.subs, look.key.exits);
+        this.needSol(look.key, rent > 0n ? rent + FEE_ROOM : WAY_OUT);
+        await lib.setExits(t, coin, p.sub, long, count, tp, sl);
+      }
+      try {
+        await lib.cancelExits(t, coin, p.sub, old);
+      } catch (e) {
+        if (sets) throw new PerpsError(`They are set, but the ones they replace couldn't be removed: ${explain(e)}`);
+        throw e;
+      }
+      const at = (a: Account | null, kind: "tp" | "sl") => (a?.exits ?? []).filter((x) => x.coin === coin && x.sub === p.sub && x.kind === kind).length;
+      await this.until((a) => (o.takeProfit === undefined || at(a, "tp") === (tp ? 1 : 0)) && (o.stopLoss === undefined || at(a, "sl") === (sl ? 1 : 0)));
+    });
+  }
+
+  /** What fund() would take from the private balance, incl. Rings' network costs. */
+  async quoteFund(coin: PerpsCoin, amount: bigint): Promise<{ usdc: bigint; sol: bigint }> {
+    const { want } = await this.planFund(coin, amount);
+    return { usdc: want.get(this.on().usdc) ?? 0n, sol: want.get(SOL) ?? 0n };
   }
 
   /**
-   * Sends USDC out of the pool: on mainnet back to the private balance through a bridge (follow it with
-   * `bridge.inStatus`), on testnet to the account's address. Returns the withdrawal's id.
+   * Fund perps from the private balance. USDC goes into the Phoenix account (the first funding opens it), counting
+   * what's already on the perps key, and SOL for rent and fees is sent along when the key runs low. SOL on its own
+   * just stays on the key. Returns what went in.
    */
-  async withdraw(amount: bigint): Promise<{ id: string; bridge: string | null }> {
-    const p = await this.on();
-    const { key, address } = this.key(p);
-    const prep = await this.api.post<{ bridge: string | null; to: string }>("/api/dex/perps/pool/withdraw", { prepare: true, amount, account: address, deliverTo: this.payer.address });
-    const ok = p.chainId === 999 ? !!prep.bridge && !same(prep.to, address) : same(prep.to, address);
-    if (!ok) throw new Error("Rings answered without a way back. Nothing was moved.");
-    const w: Withdraw = { account: address, amount, to: prep.to, nonce: BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000)), deadline: BigInt(now() + 600) };
-    const made = await this.api.post<{ id: string }>("/api/dex/perps/pool/withdraw", { w, sig: sign(key, digests.withdraw(p, w)), bridge: prep.bridge });
-    return { id: made.id, bridge: prep.bridge };
+  fund(coin: PerpsCoin, amount: bigint): Promise<bigint> {
+    return this.moving(async () => {
+      const { key, sol, usdc, costs, want } = await this.planFund(coin, amount);
+      if (want.size) await this.payer.ready(want);
+      if (sol > 0n) await this.payIn("SOL", sol, costs.SOL);
+      if (coin === "SOL") return sol;
+      if (usdc > 0n) {
+        if (!key.usdcAccount) await this.sign("The USDC wasn't paid.", (t, lib) => lib.openUsdc(t, this.on().usdc));
+        await this.payIn("USDC", usdc, costs.USDC);
+      }
+      return this.putIn(amount);
+    });
   }
 
-  /** Reads the account until an order or a deposit, withdrawal or cancel has ended, or the time is up. */
-  async wait(id: string, timeoutMs = 600_000): Promise<PerpsOrder | PerpsAction> {
-    const end = Date.now() + timeoutMs;
-    for (;;) {
-      // a read failing now and then doesn't end the wait
-      const a = await this.account().catch((e: Error) => {
-        if (Date.now() >= end) throw e;
+  /** Deposit the USDC sitting on the perps key into the Phoenix account. Returns the amount. */
+  deposit(): Promise<bigint> {
+    return this.moving(() => this.putIn());
+  }
+
+  /**
+   * Withdraw USDC to the private balance, everything that can come out by default. Takes what's on the perps key first,
+   * then from the Phoenix account (Phoenix keeps 0.50 USDC on top). With "SOL" it takes back the key's SOL, the key
+   * can't trade without it after that. Returns what reaches the private balance.
+   */
+  withdraw(coin: PerpsCoin, amount?: bigint): Promise<bigint> {
+    return this.moving(async () => {
+      this.on();
+      oneOf("coin", coin, "USDC", "SOL");
+      const terms = await this.api.get<{ on: boolean; payTo?: string } & Record<"sol" | "usdc", { cost: string; min: string }>>("/api/terminal/payout");
+      if (!terms.on || !terms.payTo) throw new PerpsError("Rings can't move it right now. Nothing was moved.");
+      const { cost, min } = coin === "SOL" ? terms.sol : terms.usdc;
+      const units = coin === "SOL" ? await this.solOut(amount) : await this.usdcOut(amount, BigInt(min));
+      if (units < BigInt(min)) throw new PerpsError(`There's no ${coin} to withdraw.`);
+      await this.payHome(coin, terms.payTo, units);
+      return units - BigInt(cost);
+    });
+  }
+
+  private on(): Venue {
+    if (!this.venue) throw new PerpsError("Perps run on mainnet only: Phoenix has no devnet.");
+    return this.venue;
+  }
+
+  // rise is big, load it on first use
+  private async lib(): Promise<Lib> {
+    this.on();
+    return import("./phoenix/trade.js");
+  }
+
+  private async read(fresh = false): Promise<Map<string, Market>> {
+    this.on();
+    const [list, stats] = await Promise.all([this.list(), this.stats(fresh)]);
+    return new Map(combineMarkets(list, stats).map((m) => [m.coin, m]));
+  }
+
+  private market(all: Map<string, Market>, coin: string): Market {
+    const m = all.get(coin);
+    if (!m) throw new PerpsError(`Phoenix has no ${coin} market.`);
+    return m;
+  }
+
+  private async key(): Promise<Key> {
+    const a = await (await this.lib()).keyAccounts(this.address, this.on().usdc);
+    const { value } = await steady(this.rpc).rpc<{ value: ({ lamports: number; data: [string, string] } | null)[] }>("getMultipleAccounts", [
+      [this.address, a.token, a.trader, a.exits],
+      { encoding: "base64", commitment: "confirmed", dataSlice: { offset: 0, length: 72 } },
+    ]);
+    const [me, token, trader, exits] = value;
+    const data = token && fromB64(token.data[0]);
+    // token account amount is the u64 at offset 64
+    return { sol: BigInt(me?.lamports ?? 0), usdc: data ? new DataView(data.buffer).getBigUint64(64, true) : 0n, usdcAccount: !!token, open: !!trader, exits: !!exits };
+  }
+
+  private async look(fresh = false): Promise<Look> {
+    const [markets, key, raw] = await Promise.all([this.read(fresh), this.key(), readTrader(this.get, this.address)]);
+    return { key, markets, account: accountOf(raw, markets) };
+  }
+
+  // phoenix's api is a few secs behind the chain. TODO: use their ws feed instead of polling
+  private async until(ok: (a: Account | null) => boolean, tries = 6): Promise<void> {
+    for (let i = 0; i < tries; i++) {
+      if (i) await sleep(1000);
+      const seen = await Promise.all([readTrader(this.get, this.address), this.read()]).then(([raw, markets]) => ok(accountOf(raw, markets)), () => false);
+      if (seen) return;
+    }
+  }
+
+  private async plan(o: PerpsOrderInput): Promise<{ plan: Plan; look: Look; book: Book | null }> {
+    oneOf("side", o.side, "buy", "sell");
+    oneOf("margin", o.margin ?? "cross", "cross", "isolated");
+    oneOf("tif", o.tif ?? "gtc", "gtc", "post", "ioc");
+    slippageOf(o.slippage);
+    const [look, book, bps] = await Promise.all([this.look(true), readBook(this.get, o.coin).catch(() => null), this.bps()]);
+    const m = this.market(look.markets, o.coin);
+    const there = look.account?.positions.filter((p) => p.coin === o.coin) ?? [];
+    const margin = o.margin ?? (there.length === 1 ? marginOf(there[0]!.sub) : "cross");
+    const ask = { isBuy: o.side === "buy", size: o.size, limit: o.price, tif: o.tif, leverage: o.leverage, margin, reduceOnly: o.reduceOnly ?? false, takeProfit: o.takeProfit, stopLoss: o.stopLoss };
+    const plan = planOrder(m, look.account, book, ask, bps / 10_000);
+    if (!plan.problem) {
+      const exits = o.takeProfit !== undefined || o.stopLoss !== undefined;
+      const rent = await (await this.lib()).rentFor(() => this.trader(steady(this.rpc).rpc), plan.isolated, plan.sub, exits, look.account!.subs, look.key.exits);
+      const need = rent > 0n ? rent + FEE_ROOM : o.reduceOnly ? WAY_OUT : NETWORK_FEES;
+      if (look.key.sol < need) plan.problem = lowSol(look.key, need);
+    }
+    return { plan, look, book };
+  }
+
+  // what an order did, once the api shows it. `takes` = the book had something for it
+  private async outcome(signature: string, was: Look, o: { coin: string; isBuy: boolean; size: number; isolated: boolean; waits: boolean; takes: boolean }): Promise<Pick<PerpsTrade, "filled" | "order">> {
+    const before = new Set(was.account?.orders.map(idOf));
+    const sizeIn = (a: Account | null) => a?.positions.find((p) => p.coin === o.coin && p.sub > 0 === o.isolated)?.size ?? 0;
+    const start = sizeIn(was.account), nearly = o.size - 10 ** -this.market(was.markets, o.coin).szDecimals / 2;
+    let filled: PerpsTrade["filled"] = null, order: PerpsOrder | null = null;
+    for (let i = 0; i < 15; i++) {
+      if (i) await sleep(1000);
+      if (!o.waits || o.takes || i >= 2) filled ??= await tradedBy(this.get, this.address, signature, 1);
+      const raw = await readTrader(this.get, this.address).catch(() => null);
+      const a = raw && accountOf(raw, was.markets);
+      if (o.waits) {
+        const mine = a?.orders.find((x) => x.coin === o.coin && x.isBuy === o.isBuy && !before.has(idOf(x)));
+        if (a) order = mine ? orderOf(mine) : null;
+        // less resting than was sent means the rest traded, it shows in the fills a moment later
+        const untouched = order !== null && order.size >= nearly;
+        if ((filled && (order || filled.size >= nearly)) || (untouched && (!o.takes || i >= 3))) break;
+      } else if (filled && ((a && Math.abs(sizeIn(a) - start) > 1e-12) || i >= 5)) break;
+    }
+    if (!filled && !order) throw new PerpsError("The order went in, but Phoenix doesn't show what it did yet: read the account before the next one.", true, signature);
+    return { filled, order };
+  }
+
+  private async trader(rpc: Rpc): Promise<Trader> {
+    return { client: await this.client(), rpc, seed: this.seed, authority: this.address as Address };
+  }
+
+  // runs actions the perps key signs, one at a time. `nothing` is the message for when nothing changed
+  private sign<T>(nothing: string, run: (t: Trader, lib: Lib) => Promise<T>): Promise<T> {
+    return this.signing(async () => {
+      const wire = steady(this.rpc);
+      try {
+        return await run(await this.trader(wire.rpc), await this.lib());
+      } catch (e) {
+        if (e instanceof PerpsError) throw e;
+        const { message = "", signature } = e as Error & { signature?: string };
+        const sent = wire.open();
+        if (sent && !/expired before landing/i.test(message)) throw new PerpsError("Solana hasn't confirmed it yet, so it may still go through: read the account before trying again.", true, sent);
+        throw new PerpsError(`${explain(e)} ${nothing}`, false, signature ?? null);
+      }
+    });
+  }
+
+  // sweep what closed isolated positions left behind back into the account
+  private async collect(t: Trader, a: Account): Promise<void> {
+    for (const sub of a.left) await (await this.lib()).sweep(t, sub);
+  }
+
+  private needSol(key: Key, need: bigint) {
+    if (key.sol < need) throw new PerpsError(lowSol(key, need));
+  }
+
+  private async planFund(coin: PerpsCoin, amount: bigint) {
+    this.on();
+    oneOf("coin", coin, "USDC", "SOL");
+    if (amount <= 0n) throw new PerpsError("The amount must be above 0.");
+    const terms = await this.api.get<{ on: boolean; cost: string; min: string; usdc: { cost: string; min: string } }>("/api/terminal/fund");
+    if (!terms.on) throw new PerpsError("Rings' private funding is switched off right now. Nothing was paid.");
+    const costs = { SOL: BigInt(terms.cost), USDC: BigInt(terms.usdc.cost) };
+    if (costs.SOL > MOST_COST.SOL || costs.USDC > MOST_COST.USDC) throw new PerpsError("Rings asks an unusual network cost. Nothing was paid.");
+    const key = await this.key();
+    const sol = coin === "SOL" ? amount : solToSend(key);
+    const usdc = coin === "USDC" && amount > key.usdc ? amount - key.usdc : 0n;
+    if (coin === "SOL" && sol < BigInt(terms.min)) throw new PerpsError(`Fund at least ${solText(BigInt(terms.min))}.`);
+    if (usdc > 0n && usdc < BigInt(terms.usdc.min)) throw new PerpsError(`Fund at least ${usdcText(BigInt(terms.usdc.min) + key.usdc)}.`);
+    const want = new Map<string, bigint>();
+    if (sol > 0n) want.set(SOL, sol + costs.SOL);
+    if (usdc > 0n) want.set(this.on().usdc, usdc + costs.USDC);
+    return { key, sol, usdc, costs, want };
+  }
+
+  // private payment to rings, which then pays the perps key
+  private async payIn(coin: PerpsCoin, amount: bigint, cost: bigint): Promise<void> {
+    const made = await this.api.post<{ id: string; payTo: string; price: string }>("/api/terminal/fund", {
+      to: this.address,
+      kind: "phoenix",
+      deliverTo: this.payer.address,
+      ...(coin === "SOL" ? { lamports: amount } : { mint: "usdc", amount }),
+    });
+    if (BigInt(made.price) !== amount + cost) throw new PerpsError("Rings asked for an unexpected payment. Nothing was paid.");
+    const path = `/api/terminal/fund/${made.id}`;
+    const { signature, slot } = await this.payer.pay(made.payTo, coin === "SOL" ? SOL : this.on().usdc, amount + cost).catch((e: Error & { maybe?: string }) => {
+      if (!e.maybe) throw e;
+      return this.landed(e.maybe, coin);
+    });
+    for (let i = 1; ; i++) {
+      try {
+        await this.api.post(path, { action: "paid", signature, slot: String(slot) });
+        break;
+      } catch (e) {
+        // 409 until rings' node has seen the payment, reporting it twice is fine
+        const { status, message } = e as { status?: number; message: string };
+        const again = !status || status === 409 || status === 429 || status >= 500;
+        if (!again || i >= 60) throw new PerpsError(`The ${coin} is paid, but Rings didn't take it in (${message}). It's Rings' to send back: give it this transaction.`, true, signature);
+        await sleep(i < 20 ? 2000 : 5000);
+      }
+    }
+    for (const end = Date.now() + 400_000; Date.now() < end; await sleep(2500)) {
+      const s = await this.api.get<{ state: string; error: string | null }>(path).catch(() => null);
+      if (s?.state === "done") return;
+      if (s?.state === "refunded") throw new PerpsError(`Rings couldn't send the ${coin}, so the payment went back to the private balance.`);
+      if (s?.state === "failed") throw new PerpsError(s.error ?? `The ${coin} funding failed.`);
+    }
+    throw new PerpsError(`The ${coin} is taking longer than usual. It reaches the perps key or comes back: look at both in a few minutes.`, true, signature);
+  }
+
+  // find where a payment landed when its confirmation got lost
+  private async landed(signature: string, coin: PerpsCoin): Promise<Sent> {
+    const { rpc } = steady(this.rpc);
+    for (let i = 0; ; i++) {
+      const st = await rpc<{ value: ({ slot: number; err: unknown; confirmationStatus?: string } | null)[] }>("getSignatureStatuses", [[signature], { searchTransactionHistory: true }]).then((r) => r.value[0], () => undefined);
+      if (st?.err) throw new PerpsError(`Solana refused the ${coin} payment. Nothing was paid.`, false, signature);
+      if (st && st.confirmationStatus !== "processed") return { signature, slot: BigInt(st.slot) };
+      // blockhash is too old by now, it can't land anymore
+      if (i >= 50) throw st === null ? new PerpsError(`The ${coin} payment didn't reach Solana. Nothing was paid.`, false, signature) : new PerpsError(`Solana doesn't say whether the ${coin} payment went through: look at this transaction before paying again.`, true, signature);
+      await sleep(2000);
+    }
+  }
+
+  // deposit all the USDC on the key. `paid` = how much should be there once the payment shows (waits for it)
+  private async putIn(paid = 0n): Promise<bigint> {
+    let key = await this.key();
+    for (let i = 0; i < 20 && key.usdc < paid; i++) {
+      await sleep(1500);
+      key = await this.key().catch(() => key);
+    }
+    if (key.usdc < paid) throw new PerpsError("The USDC is paid, but Solana doesn't show it on the perps key yet: deposit() puts it in once it does.", true);
+    if (key.usdc <= 0n) throw new PerpsError("There's no USDC on the perps key.");
+    const was = key.open ? await this.look().then((l) => l.account?.cross.value ?? 0, () => 0) : 0;
+    await this.sign("The USDC is on the perps key: deposit() puts it in.", async (t, lib) => {
+      if (!key.open) await lib.register(t);
+      await lib.deposit(t, key.usdc);
+    });
+    await this.until((a) => (a?.cross.value ?? 0) >= was + (Number(key.usdc) / 1e6) * 0.9, 10);
+    return key.usdc;
+  }
+
+  private async solOut(amount?: bigint): Promise<bigint> {
+    const { sol } = await this.key();
+    const units = amount ?? sol - SIGNATURE_FEE;
+    const rest = sol - SIGNATURE_FEE - units;
+    if (sol > 0n && (rest < 0n || (rest > 0n && rest < RENT_FREE))) throw new PerpsError(`The perps key holds ${solText(sol)}: take all of it, or leave ${solText(RENT_FREE + SIGNATURE_FEE)} or more. Nothing was moved.`);
+    return units;
+  }
+
+  // gets the USDC that goes home onto the perps key, returns the amount
+  private async usdcOut(amount: bigint | undefined, min: bigint): Promise<bigint> {
+    const { key, account } = await this.look(true);
+    const waiting = key.usdc >= min ? key.usdc : 0n;
+    const free = freeUsdc(account);
+    const units = amount ?? waiting + (free >= WITHDRAW_MIN ? free : 0n);
+    const out = units > waiting ? units - waiting : 0n;
+    if (out === 0n) return units;
+    if (out > free) throw new PerpsError(`${usdcText(waiting + free)} can come out now, with Phoenix's ${usdcText(WITHDRAW_FEE)} on top. Nothing was moved.`);
+    if (out < WITHDRAW_MIN) throw new PerpsError(`Phoenix pays out ${usdcText(WITHDRAW_MIN)} or more${waiting > 0n ? `, and ${usdcText(waiting)} is on the perps key already` : ""}. Nothing was moved.`);
+    this.needSol(key, WAY_OUT);
+    const signature = await this.sign("Nothing was moved.", async (t, lib) => {
+      await this.collect(t, account!);
+      return lib.withdraw(t, out);
+    });
+    for (let i = 0; i < 20; i++) {
+      await sleep(1500);
+      const now = await this.key().catch(() => null);
+      if (now && now.usdc >= key.usdc + out) return units;
+    }
+    throw new PerpsError("Phoenix hasn't paid it out to the perps key yet: withdraw again in a minute to send it on.", true, signature);
+  }
+
+  // key pays rings, rings pays the private balance
+  private async payHome(coin: PerpsCoin, payTo: string, amount: bigint): Promise<void> {
+    const mint = coin === "SOL" ? SOL : this.on().usdc;
+    for (let round = 1; ; round++) {
+      const tx = await this.payer.signDeposit(this.seed, payTo, mint, amount);
+      const failed = await this.handOver({ tx, mint: coin === "SOL" ? "sol" : "usdc", amount });
+      if (!failed) return;
+      if (round >= 3) throw new PerpsError(`${failed} The ${coin} is still on the perps key.`);
+      await sleep(2000);
+    }
+  }
+
+  // null once the private balance has it, otherwise why nothing left the key
+  private async handOver(payment: { tx: string; mint: string; amount: bigint }): Promise<string | null> {
+    const id = bytesToHex(randomBytes(16));
+    const body = { id, ...payment, deliverTo: this.payer.address, wallet: this.payer.wallet };
+    let taken = false;
+    for (let i = 0; i < 5 && !taken; i++) {
+      if (i) await sleep(3000);
+      try {
+        await this.api.post("/api/terminal/payout", body);
+        taken = true;
+      } catch (e) {
+        // no answer, sending the same payment again only counts once
+        const { status, message } = e as { status?: number; message: string };
+        if (status && status < 500 && status !== 429) return message;
+      }
+    }
+    // rings might have one it never answered for
+    for (let i = 0, unknown = 0; i < 240; i++) {
+      const s = await this.api.get<{ state: string; error: string | null }>(`/api/terminal/payout/${id}`).catch((e: { status?: number }) => {
+        unknown = e.status === 404 ? unknown + 1 : 0;
         return null;
       });
-      const x = a && (a.orders.find((o) => o.id === id) ?? a.actions.find((o) => o.id === id));
-      if (x && (!LIVE.includes(x.state) || Date.now() >= end)) return x;
-      if (a && !x && Date.now() >= end) throw new Error(`Rings shows nothing for ${id}.`);
+      if (s) taken = true;
+      if (s?.state === "done") return null;
+      if (s?.state === "failed") return s.error ?? "It didn't go through.";
+      if (!taken && unknown >= 8) return "Rings couldn't be reached.";
       await sleep(1500);
     }
-  }
-
-  private async load(fresh = false): Promise<Pool | null> {
-    if (!fresh && this.cached && Date.now() - this.cached.at < 60_000) return this.cached.pool;
-    const p = await this.api.get<Pool | { on: false }>("/api/dex/perps/pool");
-    if (!p.on) return null;
-    if (p.chainId === 999 && (!same(p.pool, MAINNET_POOL) || !same(p.usdcDomain, MAINNET_USDC_DOMAIN))) throw new Error("Rings named a perps pool this SDK doesn't know. Nothing was signed.");
-    this.cached = { at: Date.now(), pool: p };
-    return p;
-  }
-
-  private async on(): Promise<Pool> {
-    const p = await this.load();
-    if (!p) throw new Error("Perps are switched off on this Rings right now.");
-    return p;
-  }
-
-  private key(p: Pool) {
-    if (this.own?.chainId !== p.chainId) {
-      const key = poolKey(this.perps, p.chainId);
-      this.own = { chainId: p.chainId, key, address: addressOf(key) };
-    }
-    return this.own;
-  }
-
-  // Signed for 3 hours, used for one.
-  private view(p: Pool, key: Uint8Array, address: string): string {
-    if (this.viewing?.pool === p.pool && this.viewing.until > Date.now()) return this.viewing.header;
-    const expiry = BigInt(now() + 3 * 3600);
-    const header = `${expiry}.${sign(key, digests.view(p, address, expiry))}`;
-    this.viewing = { pool: p.pool, header, until: Date.now() + 3600_000 };
-    return header;
-  }
-
-  // What deposits may still add before the account's cap, and the USDC on the address no waiting deposit claims.
-  private room(a: PerpsAccount, p: Pool) {
-    const queued = a.actions.filter((x) => x.kind === "deposit" && x.state === "queued").reduce((t, x) => t + (x.amount ?? 0n), 0n);
-    const room = BigInt(p.params.maxAccountCollateral) - a.collateral - queued;
-    const there = a.onAddress - queued;
-    return { room: room > 0n ? room : 0n, there: there > 0n ? there : 0n };
+    throw new PerpsError(taken ? "Rings has it, but paying the private balance is taking longer than usual: look at it again in a few minutes." : "Rings can't be reached, and the payment may still go through: look at the private balance in a few minutes before trying again.", true);
   }
 }

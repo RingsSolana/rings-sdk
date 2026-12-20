@@ -11,20 +11,20 @@ export interface Quote {
   sell: string;
   buy: string;
   amount: bigint;
-  /** What the route gives at the quoted price, before Rings' fee on a sale. 0n on devnet, which has no market. */
+  /** expected output at the quoted price, before Rings' fee on a sale. 0n on devnet (no market there) */
   out: bigint;
-  /** The least the swap may give: below it, Rings refunds instead. */
+  /** if the swap would give less, Rings refunds instead */
   minOut: bigint;
   slippageBps: number;
   route: string[];
-  /** Token accounts the route opens. Their rent is part of `costs` and comes back to the private balance. */
+  /** token accounts the route opens, their rent is in `costs` and comes back to the private balance */
   accounts: number;
   deliver: "private" | "wallet";
-  /** For deliver "wallet": the address the coins go to. */
+  /** deliver: "wallet" only */
   to?: string;
-  /** Rings' network costs in lamports, paid with the swap. */
+  /** Rings' network costs, lamports */
   costs: bigint;
-  /** Rings' fee in lamports, paid with the swap; null on a sale, where it comes out of the SOL the sale gives. */
+  /** lamports. null when selling for SOL, then it comes out of the SOL you get */
   fee: bigint | null;
   feeBps: number;
 }
@@ -33,7 +33,7 @@ export interface SwapState {
   id: string;
   state: string;
   error: string | null;
-  /** What the swap gave, and what reached you once Rings' fee on a sale is taken. */
+  /** what the swap gave, and what reached you after Rings' fee on a sale */
   out: bigint | null;
   received: bigint | null;
   swapSignature: string | null;
@@ -47,12 +47,12 @@ export interface OrderInput {
   sell: string;
   buy: string;
   amount: bigint;
-  /** limit: the least the whole amount must give. stop: sell once it would give this much or less. */
+  /** limit: min output for the whole amount. stop: sells once it would give this much or less */
   targetOut?: bigint;
-  /** dca: how many rounds, and seconds between them. */
+  /** dca: number of rounds and seconds between them */
   rounds?: number;
   every?: number;
-  /** limit and stop: seconds the order stays open. */
+  /** limit / stop: seconds until it expires */
   expiresIn?: number;
   slippageBps?: number;
   deliver?: "private" | "wallet";
@@ -62,9 +62,9 @@ export interface OrderInput {
 export interface Order {
   id: string;
   kind: OrderKind;
-  /** open, closing, then closed; an order never paid for ends unpaid. */
+  /** open -> closing -> closed. unpaid if it was never paid for */
   state: string;
-  /** Once closing: filled, cancelled, expired or failed. */
+  /** once closing: filled, cancelled, expired or failed */
   outcome: string | null;
   inputMint: string;
   outputMint: string;
@@ -86,14 +86,17 @@ interface Made {
   feeBps?: number;
 }
 
-/** What the dex needs from an account: where refunds go, what it holds, and paying Rings privately. */
+// what the product modules need from the account: refund address, balance, private payments
 export interface Payer {
   address: string;
   wallet: string;
   holds(mint: string): Promise<bigint>;
-  /** Merges, paying nothing, until each coin's total fits one payment; throws when any can't be covered. */
+  /** merges (pays nothing) until each coin's total fits one payment, throws if any can't be covered */
   ready(want: ReadonlyMap<string, bigint>): Promise<void>;
+  /** on error, `maybe` means the payment may have gone out under that signature */
   pay(to: string, mint: string, amount: bigint): Promise<Sent>;
+  /** another key's deposit into a private balance, signed but not sent */
+  signDeposit(fromSeed: Uint8Array, to: string, mint: string, amount: bigint): Promise<string>;
 }
 
 export class Dex {
@@ -108,7 +111,7 @@ export class Dex {
     const deliver = input.deliver ?? "private";
     const route = this.network === "mainnet" ? await jupiterQuote(input.sell, input.buy, input.amount, slippageBps) : { out: 0n, minOut: 1n, route: ["devnet"], accounts: 2 };
     const qs = new URLSearchParams({ in: feed(input.sell), out: feed(input.buy), deliver, accounts: String(route.accounts), amount: String(input.amount), minOut: String(route.minOut) });
-    // The swap prices a coin with no USD price from what its quote buys, not from minOut.
+    // a token with no usd price is priced from what the quote buys, not from minOut
     if (route.out > 0n) qs.set("outAmount", String(route.out));
     if (deliver === "wallet") qs.set("wallet", input.to ?? this.payer.wallet);
     const c = await this.api.get<{ price?: string; error?: string; feeBps?: number; fee?: string | null; feeError?: string | null }>(`/api/dex/costs?${qs}`);
@@ -117,7 +120,7 @@ export class Dex {
     return { sell: input.sell, buy: input.buy, amount: input.amount, slippageBps, deliver, to: input.to, ...route, costs: BigInt(c.price), fee: c.fee ? BigInt(c.fee) : null, feeBps: c.feeBps ?? 0 };
   }
 
-  /** Pays for the swap privately and waits until Rings has delivered (or refunded) it. */
+  /** Pays for the swap privately and waits until Rings delivers it (or refunds). */
   async swap(q: Quote, opts: { timeoutMs?: number } = {}): Promise<SwapState> {
     const made = await this.api.post<Made>("/api/dex/swaps", {
       inputMint: feed(q.sell),
@@ -151,7 +154,7 @@ export class Dex {
     }
   }
 
-  /** Places a limit, stop or DCA order, paid privately up front. What it doesn't use comes back to the private balance. */
+  /** Limit, stop or DCA order, paid privately up front. Whatever it doesn't use goes back to the private balance. */
   async order(o: OrderInput): Promise<Order> {
     const deliver = o.deliver ?? "private";
     const slippageBps = o.slippageBps ?? 100;
@@ -171,8 +174,8 @@ export class Dex {
         wallet: deliver === "wallet" ? (o.to ?? this.payer.wallet) : undefined,
         deliverTo: this.payer.address,
       });
-    // Rings refuses (409, nothing paid) an order priced for fewer token accounts than the route it finds; a DCA is routed
-    // one round at a time. After a refusal, look again and ask for at least one more: Rings may have seen a longer route.
+    // rings refuses (409, nothing paid) an order priced for fewer token accounts than the route it finds. dca is routed
+    // one round at a time. after a 409 look again and ask for at least one more, rings may have seen a longer route
     const first = o.kind === "dca" && o.rounds ? o.amount / BigInt(o.rounds) : o.amount;
     let accounts = 0;
     let made: Made & { costs: string };
@@ -193,7 +196,7 @@ export class Dex {
     return this.orderStatus(made.id);
   }
 
-  /** This account's orders until they close. A closed order no longer names its account: keep its id to look it up. */
+  /** Open orders. A closed order isn't linked to the account anymore, keep its id if you want to look it up. */
   async orders(): Promise<Order[]> {
     return (await this.api.get<{ orders: Order[] }>("/api/dex/orders")).orders;
   }
@@ -202,12 +205,12 @@ export class Dex {
     return this.api.get<Order>(`/api/dex/orders/${id}`);
   }
 
-  /** Closes an open order; what it holds comes back to the private balance. */
+  /** Cancels an open order, what's left goes back to the private balance. */
   async cancel(id: string): Promise<void> {
     await this.api.post(`/api/dex/orders/${id}`, { action: "cancel" });
   }
 
-  // Every coin is checked and merged before the first payment, then SOL goes first: a failed coin payment strands only the SOL part.
+  // check and merge every coin before paying anything, then pay SOL first so a failed token payment only strands the SOL part
   private async payAll(made: Made) {
     const want = new Map<string, bigint>();
     for (const p of made.payments) want.set(p.mint, (want.get(p.mint) ?? 0n) + BigInt(p.amount));
@@ -224,7 +227,7 @@ export class Dex {
     return paid;
   }
 
-  // Rings answers 409 until its node has seen the payments.
+  // 409 until rings' node has seen the payments
   private async tell(path: string, payments: { signature: string; slot: string }[]) {
     for (let i = 1; ; i++) {
       try {
@@ -244,7 +247,7 @@ async function jupiterQuote(sell: string, buy: string, amount: bigint, slippageB
   const q = (await res.json().catch(() => ({}))) as { outAmount?: string; otherAmountThreshold?: string; error?: string; routePlan?: { swapInfo?: { label?: string; inputMint?: string; outputMint?: string } }[] };
   if (!q.outAmount || !q.otherAmountThreshold) throw new Error(q.error ? `No route: ${q.error}` : "No route for this swap right now");
   const hops = (q.routePlan ?? []).map((p) => p.swapInfo ?? {});
-  // Every token account the route touches, but the one sold from, is opened for the swap and closed after (SOL's too).
+  // every token account on the route except the one sold from is opened for the swap and closed after (wsol too)
   const mints = new Set(hops.flatMap((h) => [h.inputMint, h.outputMint]).filter((m): m is string => Boolean(m)));
   if (feed(sell) !== WSOL) mints.delete(sell);
   return {
@@ -255,13 +258,13 @@ async function jupiterQuote(sell: string, buy: string, amount: bigint, slippageB
   };
 }
 
-/** Rings may ask only for the coin sold, exactly, and SOL for its costs and fee as quoted, with a little room for costs. */
+// rings can only ask for exactly the coin sold, plus SOL for costs and fee as quoted (a bit of room on costs)
 function checkAsked(made: Made, q: Quote) {
   const total = new Map<string, bigint>();
   for (const p of made.payments) total.set(p.mint, (total.get(p.mint) ?? 0n) + BigInt(p.amount));
   const fee = made.fee ? BigInt(made.fee) : 0n;
   const quoted = q.fee ?? 0n;
-  // A two-coin swap's fee is priced again when it is made: half again of room for the market moving.
+  // a two-coin swap's fee is priced again when it's made, so allow 50% over the quote for the market moving
   const room = q.costs + q.costs / 4n + 1_000_000n + fee;
   const sol = total.get(SOL) ?? 0n;
   const ok =

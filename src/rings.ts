@@ -4,21 +4,21 @@ import { ShieldedAddress } from "@heliuslabs/spr";
 import { Api } from "./api.js";
 import { b64, base58, fromB64, fromBase58, utf8 } from "./codec.js";
 import { accountKeys, keyHostOf, keyMessage, loginMessage } from "./keys.js";
-import { FEE_FLOAT, SOL, addressOf, connect, decimalsOf, deposit, keypairOf, mergeFor, plainUtxos, privateTransfer, publicSol, sendSol, sync, withdraw, type Client, type Network, type Sent } from "./chain.js";
+import { FEE_FLOAT, SOL, addressOf, connect, decimalsOf, deposit, keypairOf, mergeFor, plainUtxos, privateTransfer, publicSol, rpcUrl, sendSol, signedDeposit, sync, withdraw, type Client, type Network, type Sent } from "./chain.js";
 import { Dex, type Payer } from "./dex.js";
 import { Launch } from "./launch.js";
 import { Bridge } from "./bridge.js";
 import { Liquidity } from "./liquidity.js";
-import { PERPS_KEY_MESSAGE, Perps, perpsKey } from "./perps.js";
+import { PERPS_KEY_MESSAGE, Perps, perpsKey, phoenix } from "./perps.js";
 import { Webhooks } from "./webhooks.js";
 
 export interface ConnectOptions {
-  /** The wallet that owns the account: its 64-byte Solana secret key, as bytes or base58. It never leaves this process. */
+  /** wallet secret key, 64 bytes or base58. never leaves this process */
   secretKey: Uint8Array | string;
-  /** Your Helius API key: the private balance is read and proven through it. Rings never sees it. */
+  /** used to read and prove the private balance, Rings never sees it */
   heliusKey: string;
   network?: Network;
-  /** The Rings API. A devnet copy of Rings runs elsewhere; mainnet is rings.run. */
+  /** Rings API base url. mainnet is rings.run, a devnet copy runs elsewhere */
   api?: string;
 }
 
@@ -27,7 +27,7 @@ export interface Holding {
   amount: bigint;
 }
 
-/** A Rings account, signed in with its wallet's key: the same account and private balance the wallet has on rings.run. */
+/** A signed in Rings account, same account and private balance the wallet has on rings.run. */
 export class Rings {
   readonly dex: Dex;
   readonly launch: Launch;
@@ -43,6 +43,7 @@ export class Rings {
     readonly api: Api,
     readonly client: Client,
     readonly network: Network,
+    rpc: string,
   ) {
     const payer: Payer = {
       address: this.address,
@@ -50,13 +51,14 @@ export class Rings {
       holds: async (mint) => (await this.balance([mint])).find((h) => h.mint === mint)?.amount ?? 0n,
       ready: (want) => this.readyToPay(want),
       pay: (to, mint, amount) => this.payPrivately(to, mint, amount),
+      signDeposit: (fromSeed, to, mint, amount) => signedDeposit(client, { fromSeed, to: ShieldedAddress.fromBytes(fromB64(to)), mint: address(mint), amount }),
     };
     this.dex = new Dex(api, network, payer);
     this.launch = new Launch(api, payer);
     this.bridge = new Bridge(api, network, payer);
     this.liquidity = new Liquidity(api, payer);
     const perpsSignature = ed25519.sign(utf8(PERPS_KEY_MESSAGE), seed);
-    this.perps = new Perps(api, network, payer, perpsKey(perpsSignature));
+    this.perps = new Perps(api, payer, perpsKey(perpsSignature), network === "mainnet" ? phoenix(rpc) : null);
     perpsSignature.fill(0);
     this.webhooks = new Webhooks(api);
   }
@@ -74,7 +76,7 @@ export class Rings {
     const keys = accountKeys(wallet, keySignature);
     keySignature.fill(0);
 
-    // The wallet and the account key both sign in: Rings binds only an account key its holder signed for.
+    // both the wallet and the account key sign in, rings only binds an account key whose holder signed for it
     const { nonce, issuedAt } = await api.post<{ nonce: string; issuedAt: string }>("/api/auth/nonce");
     const message = loginMessage({ domain: api.host, wallet, nonce, issuedAt, x25519: b64(keys.x25519Public), ed25519: b64(keys.edPublic), account: addressOf(keys.account) });
     await api.post("/api/auth/verify", {
@@ -82,20 +84,20 @@ export class Rings {
       signature: base58(ed25519.sign(utf8(message), seed)),
       accountSignature: base58(ed25519.sign(utf8(message), keys.account)),
     });
-    return new Rings(wallet, seed, keys.account, api, await connect(network, o.heliusKey), network);
+    return new Rings(wallet, seed, keys.account, api, await connect(network, o.heliusKey), network, rpcUrl(network, o.heliusKey));
   }
 
-  /** The private address other Rings accounts pay this one at. */
+  /** Shielded address other Rings accounts pay this one at. */
   get address(): string {
     return b64(keypairOf(this.account).shieldedAddress().toBytes());
   }
 
-  /** The account key: the public address that owns the private balance and pays its network fees. */
+  /** Public key that owns the private balance, also pays its tx fees. */
   get accountKey(): string {
     return addressOf(this.account);
   }
 
-  /** What the private balance holds; `mints` are looked up even when the balance holds none yet. SOL is always listed. */
+  /** What's in the private balance. SOL is always listed, plus any `mints` you pass even if there's none of it. */
   async balance(mints: string[] = []): Promise<Holding[]> {
     const { wallet } = await sync(this.client, this.account, mints.map((m) => address(m)));
     const held = wallet.balances(true).map((b) => ({ mint: String(b.mint), amount: b.amount }));
@@ -103,18 +105,18 @@ export class Rings {
     return held;
   }
 
-  /** Coins from the wallet into the private balance. The deposit itself is public: it shows the wallet paying in. */
+  /** Deposit from the wallet into the private balance. The deposit itself is public (it shows the wallet paying in). */
   async add(mint: string, amount: bigint): Promise<Sent> {
     await this.keepFees();
     return deposit(this.client, { fromSeed: this.seed, to: keypairOf(this.account).shieldedAddress(), mint: address(mint), amount });
   }
 
-  /** Pays another Rings account from the private balance. Nothing on chain links the two. */
+  /** Pay another Rings account from the private balance, nothing on chain links the two. */
   async send(mint: string, amount: bigint, to: string): Promise<Sent> {
     return this.payPrivately(to, mint, amount);
   }
 
-  /** Coins out of the private balance to a public address, the wallet by default. */
+  /** Withdraw to a public address, the wallet by default. */
   async withdraw(mint: string, amount: bigint, to: string = this.wallet): Promise<Sent> {
     await this.mustHold(mint, amount);
     await this.keepFees();
@@ -131,7 +133,7 @@ export class Rings {
     return privateTransfer(this.client, { seed: this.account, to: ShieldedAddress.fromBytes(fromB64(to)), mint: address(mint), amount });
   }
 
-  // Before the first of several payments: a merge failing between them would strand the first with Rings.
+  // merge before the first of several payments, a merge failing in between would leave the first one stuck with rings
   private async readyToPay(want: ReadonlyMap<string, bigint>) {
     const coins = [...want].map(([mint, amount]) => [address(mint), amount] as const);
     const { wallet } = await sync(this.client, this.account, coins.map(([mint]) => mint));
@@ -148,7 +150,7 @@ export class Rings {
     if (have < amount) throw new Error(`The private balance holds ${have} of ${mint}, this needs ${amount}. Nothing was sent.`);
   }
 
-  // The account key pays the network fees of private transactions: refilled from the wallet when it runs low.
+  // the account key pays fees for private txs, top it up from the wallet when it runs low
   private async keepFees() {
     const key = addressOf(this.account);
     const have = await publicSol(this.client, key);

@@ -46,6 +46,7 @@
     "privacy",
     "rings",
     "swap",
+    "perps",
     "webhooks"
   ]
 }

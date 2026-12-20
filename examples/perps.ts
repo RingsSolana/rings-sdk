@@ -1,26 +1,23 @@
-// Opens a small long in the perps pool with a stop-loss under it, then closes it. The pool account needs USDC first:
-// rings.perps.fund("USDC", 10_000_000n) bridges 10 USDC in from the private balance.
+// opens a small long on phoenix with tp/sl, then closes it. fund the perps account first, e.g.
+// rings.perps.fund("USDC", 20_000_000n) for 20 USDC. real money, phoenix is mainnet only
 //   WALLET_SECRET=... HELIUS_KEY=... npx tsx examples/perps.ts [coin] [size]
 import { Rings } from "../src/index.js";
 
 const [coin = "SOL", size = "0.1"] = process.argv.slice(2);
 
-const rings = await Rings.connect({
-  secretKey: process.env.WALLET_SECRET!,
-  heliusKey: process.env.HELIUS_KEY!,
-  network: process.env.RINGS_NETWORK === "devnet" ? "devnet" : "mainnet",
-  api: process.env.RINGS_API,
-});
+const rings = await Rings.connect({ secretKey: process.env.WALLET_SECRET!, heliusKey: process.env.HELIUS_KEY! });
 const account = await rings.perps.account();
-console.log(`pool account ${account.address}: ${Number(account.collateral) / 1e6} USDC in, ${account.positions.length} positions`);
+console.log(`perps account ${account.address}: ${Number(account.value) / 1e6} USDC, ${account.positions.length} positions`);
 
-const opened = await rings.perps.order({ coin, side: "buy", size: Number(size) });
-if (opened.state !== "filled" || !opened.fill) throw new Error(`not filled: ${opened.state} ${opened.reason ?? ""}`);
-console.log(`long ${opened.fill.size} ${coin} at ${opened.fill.price}`);
+const price = await rings.perps.price(coin);
+const order = { coin, side: "buy" as const, size: Number(size), takeProfit: price * 1.1, stopLoss: price * 0.95 };
+const quote = await rings.perps.quote(order);
+if (quote.problem) throw new Error(quote.problem);
+console.log(`${quote.size} ${coin} for about ${Number(quote.value) / 1e6} USDC, fee ${Number(quote.fee) / 1e6}, liquidated at ${quote.liquidationPrice}`);
 
-const stop = await rings.perps.order({ coin, side: "sell", size: opened.fill.size, trigger: opened.fill.price * 0.9, reduceOnly: true });
-console.log(`stop-loss waits at ${stop.trigger}`);
+const opened = await rings.perps.order(order);
+console.log(`long ${opened.filled?.size} ${coin} at ${opened.filled?.price}`, opened.exitsError ?? "");
 
 const closed = await rings.perps.close(coin);
-console.log(`closed at ${closed.fill?.price}, pnl ${Number(closed.fill?.pnl ?? 0n) / 1e6} USDC`);
+console.log(`closed at ${closed.filled?.price}: https://solscan.io/tx/${closed.signature}`);
 process.exit(0);
